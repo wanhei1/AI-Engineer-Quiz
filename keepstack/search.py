@@ -19,11 +19,14 @@ from .db import get_conn
 # Predicate that matches nothing, used when the filters contradict each other.
 _NO_MATCH = ("0", [])
 
+# Every ordering ends on the primary key so the order is total: rows with the
+# same created_at (bulk imports, seeds) keep a fixed position and LIMIT/OFFSET
+# pages can neither repeat nor skip them.
 SORTS = {
-    "newest": "a.created_at DESC",
-    "oldest": "a.created_at ASC",
-    "name": "a.title ASC",
-    "largest": "a.size DESC",
+    "newest": "a.created_at DESC, a.id DESC",
+    "oldest": "a.created_at ASC, a.id ASC",
+    "name": "a.title ASC, a.id ASC",
+    "largest": "a.size DESC, a.id DESC",
 }
 
 
@@ -67,12 +70,8 @@ def search(
     where_sql, params = build_where(q=q, media_type=media_type, tags=[tag, *tags],
                                     exclude_tags=exclude_tags,
                                     collection_id=collection_id, status=status)
-    if q.strip():
-        order = ("(SELECT bm25(asset_fts) FROM asset_fts "
-                 "WHERE asset_fts MATCH ? AND asset_fts.rowid = a.id)")
-        order_params = [_fts_query(q)]
-    else:
-        order, order_params = SORTS.get(sort, SORTS["newest"]), []
+    # The chosen sort applies with or without a keyword (no relevance ranking).
+    order = SORTS.get(sort, SORTS["newest"])
 
     total = conn.execute(
         f"SELECT COUNT(*) AS c FROM assets a WHERE {where_sql}", params
@@ -81,7 +80,7 @@ def search(
     rows = conn.execute(
         f"""SELECT a.* FROM assets a WHERE {where_sql}
             ORDER BY {order} LIMIT ? OFFSET ?""",
-        [*params, *order_params, limit, offset],
+        [*params, limit, offset],
     ).fetchall()
 
     return {

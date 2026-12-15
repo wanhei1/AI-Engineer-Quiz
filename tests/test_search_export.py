@@ -127,3 +127,56 @@ def test_media_type_filter_combines_with_scenario(client, auth, data, target_id)
 def test_legacy_single_tag_param_still_works(client, auth, data):
     keys = keys_of(data, client.get("/api/assets", params={"tag": "internal"}, headers=auth).json()["items"])
     assert keys == ["x_internal"]
+
+
+# --------------------------------------------------------------------------
+# Sorting and paging
+# --------------------------------------------------------------------------
+def _all_pages(client, auth, params, page_size):
+    seen, offset, totals = [], 0, set()
+    while True:
+        body = client.get("/api/assets", headers=auth,
+                          params={**params, "limit": page_size, "offset": offset}).json()
+        totals.add(body["total"])
+        if not body["items"]:
+            break
+        seen.extend(i["uuid"] for i in body["items"])
+        offset += page_size
+    return seen, totals
+
+
+def _expected_order(data, sort):
+    rows = [a for a in scenario.ASSETS if a[0] in scenario.EXPECTED_MATCHES]
+    rows.sort(key=lambda a: (a[5], data[a[0]]["id"]), reverse=(sort == "newest"))
+    return [data[a[0]]["uuid"] for a in rows]
+
+
+@pytest.mark.parametrize("sort", ["newest", "oldest"])
+def test_keyword_search_respects_sort(client, auth, data, target_id, sort):
+    body = client.get("/api/assets", params=scenario_params(target_id, sort=sort), headers=auth).json()
+    assert [i["uuid"] for i in body["items"]] == _expected_order(data, sort)
+    stamps = [i["created_at"] for i in body["items"]]
+    assert stamps == sorted(stamps, reverse=(sort == "newest"))
+
+
+@pytest.mark.parametrize("sort", ["newest", "oldest"])
+@pytest.mark.parametrize("page_size", [1, 2, 3])
+def test_paging_with_equal_created_at_has_no_gaps_or_repeats(client, auth, data, target_id,
+                                                              sort, page_size):
+    # m2..m5 share one created_at; every page size must still walk all 7 once.
+    seen, totals = _all_pages(client, auth, scenario_params(target_id, sort=sort), page_size)
+    assert totals == {len(scenario.EXPECTED_MATCHES)}
+    assert len(seen) == len(set(seen))
+    assert seen == _expected_order(data, sort)
+
+
+def test_paging_is_repeatable(client, auth, data, target_id):
+    params = scenario_params(target_id, limit=3, offset=3)
+    first = client.get("/api/assets", params=params, headers=auth).json()["items"]
+    second = client.get("/api/assets", params=params, headers=auth).json()["items"]
+    assert [i["uuid"] for i in first] == [i["uuid"] for i in second]
+
+
+def test_offset_past_the_end_returns_empty_page_with_total(client, auth, data, target_id):
+    body = client.get("/api/assets", params=scenario_params(target_id, offset=50), headers=auth).json()
+    assert body["items"] == [] and body["total"] == len(scenario.EXPECTED_MATCHES)
