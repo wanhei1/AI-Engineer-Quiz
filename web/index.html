@@ -97,8 +97,21 @@
           </form>
 
           <div id="active-filters" class="active-filters hidden" aria-live="polite"></div>
+          <div id="list-status" class="list-status hidden" role="status" aria-live="polite"></div>
           <div id="grid" class="grid"></div>
           <div id="empty" class="empty hidden">No assets yet. Click Upload to get started.</div>
+          <nav id="pager" class="pager hidden" aria-label="Result pages">
+            <button id="page-prev" class="btn" type="button">&larr; Previous</button>
+            <span id="page-info" class="muted"></span>
+            <button id="page-next" class="btn" type="button">Next &rarr;</button>
+            <label class="inline">Per page
+              <select id="page-size">
+                <option value="24">24</option>
+                <option value="48">48</option>
+                <option value="96">96</option>
+              </select>
+            </label>
+          </nav>
         </div>
 
         <div id="view-collections" class="view hidden">

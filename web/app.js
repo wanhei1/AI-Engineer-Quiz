@@ -4,7 +4,7 @@ const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const state = { token: localStorage.getItem("keepstack_token"), user: null,
   // search conditions (keyword search only; the semantic entry is hidden)
   q: "", media: null, collection: null, tags: [], exclude: [], sort: "newest",
-  collections: [] };
+  page: 0, pageSize: 24, total: 0, collections: [] };
 
 // ---------- API helper ----------
 async function api(path, opts = {}) {
@@ -66,13 +66,23 @@ $$(".nav-item").forEach(btn => btn.addEventListener("click", () => {
 const normTag = (t) => (t || "").trim().toLowerCase();
 const hasConditions = () => !!(state.q.trim() || state.media || state.collection || state.tags.length || state.exclude.length);
 
-// Every condition change goes through here.
+// Every condition change goes through here, and always returns to page 1.
 function setConditions(mutate) {
   clearTimeout(searchTimer);  // this load already includes any pending keyword
   mutate(state);
+  state.page = 0;
   syncControls();
   loadLibrary();
 }
+
+function goToPage(page) {
+  state.page = Math.max(0, page);
+  loadLibrary();
+  $("#view-library").scrollIntoView({ block: "start" });
+}
+$("#page-prev").addEventListener("click", () => goToPage(state.page - 1));
+$("#page-next").addEventListener("click", () => goToPage(state.page + 1));
+$("#page-size").addEventListener("change", (e) => setConditions(s => { s.pageSize = +e.target.value; }));
 
 // Query string for the current conditions.
 function searchParams() {
@@ -154,14 +164,67 @@ async function loadFilterOptions() {
   } catch (err) { toast("Could not load filter options", "err"); }
 }
 
+// Only the newest request may render. Each load gets a sequence number and
+// aborts the previous request, so a slow response for old conditions can
+// never overwrite the results for the current ones.
+let loadSeq = 0, loadCtl = null;
 async function loadLibrary() {
-  const data = await api("/api/assets?" + searchParams().toString());
+  const seq = ++loadSeq;
+  loadCtl?.abort();
+  loadCtl = new AbortController();
+  const p = searchParams();
+  p.set("limit", state.pageSize);
+  p.set("offset", state.page * state.pageSize);
+  setListStatus("loading");
+  let data;
+  try {
+    data = await api("/api/assets?" + p.toString(), { signal: loadCtl.signal });
+  } catch (err) {
+    if (seq !== loadSeq || err.name === "AbortError") return;
+    setListStatus("error", err.message === "unauthorised" ? "Session expired." : "Could not load assets.");
+    return;
+  }
+  if (seq !== loadSeq) return;
+  // The page can fall off the end if assets were removed meanwhile.
+  const lastPage = Math.max(0, Math.ceil(data.total / state.pageSize) - 1);
+  if (state.page > lastPage) { state.page = lastPage; return loadLibrary(); }
+  setListStatus(null);
+  state.total = data.total;
   renderFacets(data.facets);
   renderGrid(data.items, data.total);
+  renderPager();
+}
+
+function setListStatus(kind, message) {
+  const box = $("#list-status");
+  $("#grid").classList.toggle("loading", kind === "loading");
+  if (kind === "error") {
+    box.className = "list-status error";
+    box.innerHTML = `${esc(message)} <button type="button" class="btn" id="retry-load">Retry</button>`;
+    $("#retry-load").addEventListener("click", loadLibrary);
+    $("#grid").innerHTML = "";
+    $("#empty").classList.add("hidden");
+    $("#pager").classList.add("hidden");
+  } else if (kind === "loading") {
+    box.className = "list-status muted";
+    box.textContent = "Loading...";
+  } else {
+    box.className = "list-status hidden";
+    box.textContent = "";
+  }
+}
+
+function renderPager() {
+  const pages = Math.max(1, Math.ceil(state.total / state.pageSize));
+  $("#pager").classList.toggle("hidden", state.total === 0);
+  $("#page-info").textContent = `Page ${state.page + 1} of ${pages} · ${state.total} matching`;
+  $("#page-prev").disabled = state.page === 0;
+  $("#page-next").disabled = state.page + 1 >= pages;
+  $("#page-size").value = String(state.pageSize);
 }
 
 function renderGrid(items, total) {
-  $("#result-title").textContent = hasConditions() ? `${total} matching assets` : `Library (${total})`;
+  $("#result-title").textContent = hasConditions() ? `${total} matching asset${total === 1 ? "" : "s"}` : `Library (${total})`;
   $("#empty").textContent = hasConditions() ? "No assets match these filters." : "No assets yet. Click Upload to get started.";
   $("#empty").classList.toggle("hidden", items.length > 0);
   $("#grid").innerHTML = items.map(a => `

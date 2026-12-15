@@ -145,6 +145,10 @@ label.inline { display: flex; align-items: center; gap: var(--s1); font-size: 13
 .chip-warn { color: var(--danger); font-size: 13px; }
 .facet-scope { text-transform: none; letter-spacing: 0; font-weight: 400; }
 .facet-note { font-size: 12px; margin: 0; }
+.list-status { margin-bottom: var(--s2); font-size: 14px; display: flex; align-items: center; gap: var(--s2); }
+.grid.loading { opacity: .55; transition: opacity .15s; }
+.pager { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: var(--s2); margin-top: var(--s4); }
+.pager .btn:disabled { opacity: .45; cursor: default; }
 
 /* ---------- grid ---------- */
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: var(--s3); }
