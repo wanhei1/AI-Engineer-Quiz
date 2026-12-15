@@ -247,4 +247,6 @@ label.inline { display: flex; align-items: center; gap: var(--s1); font-size: 13
   .topbar { grid-template-columns: 1fr; gap: var(--s2); }
   .layout { grid-template-columns: 1fr; }
   .sidebar { display: none; }
+  .content { padding: var(--s2); }
+  .view-head, .view-controls { flex-wrap: wrap; }
 }
