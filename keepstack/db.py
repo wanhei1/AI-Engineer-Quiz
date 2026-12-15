@@ -125,6 +125,9 @@ CREATE TABLE IF NOT EXISTS asset_tags (
     FOREIGN KEY (asset_id) REFERENCES assets (id) ON DELETE CASCADE,
     FOREIGN KEY (tag_id)   REFERENCES tags (id)   ON DELETE CASCADE
 );
+-- The primary key only serves "tags of an asset". Tag filters go the other
+-- way ("assets of a tag"), which needs its own covering index.
+CREATE INDEX IF NOT EXISTS idx_asset_tags_tag ON asset_tags (tag_id, asset_id);
 
 -- Per-status tag usage, kept exact by the triggers below so the tag facet
 -- reads one small table instead of joining asset_tags to assets on every

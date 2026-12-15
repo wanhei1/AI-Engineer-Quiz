@@ -1,8 +1,14 @@
 """Tests for the changes that keep list requests fast on a large catalog.
 
-The facet count tables (tag_counts, media_counts) must always equal a
-recount from the base tables, whatever writes happened.
+Two things must hold no matter how the queries are phrased:
+
+* the facet count tables (tag_counts, media_counts) always equal a recount
+  from the base tables, whatever writes happened;
+* a filter returns the same rows whichever id list the query starts from,
+  or when it walks the sort index instead, for the list count, the list
+  page and the export.
 """
+import itertools
 import uuid
 
 import pytest
@@ -167,3 +173,138 @@ def test_rebuild_repairs_wrong_counts(catalog):
     rebuild_facet_counts(catalog)
     catalog.commit()
     assert _stored(catalog) == _recount(catalog)
+
+
+# --------------------------------------------------------------------------
+# Tag filters: every phrasing returns the same rows
+# --------------------------------------------------------------------------
+def _brute_force(conn, *, q="", tags=(), exclude_tags=(), media_type=None,
+                 collection_id=None, sort="newest"):
+    """The expected ids, computed in Python from the raw tables."""
+    tag_sets: dict[int, set] = {}
+    for r in conn.execute("SELECT at.asset_id, t.name FROM asset_tags at JOIN tags t ON t.id = at.tag_id"):
+        tag_sets.setdefault(r["asset_id"], set()).add(r["name"])
+    rows = [dict(r) for r in conn.execute("SELECT * FROM assets WHERE status = 'active'")]
+    members = {r["asset_id"] for r in conn.execute(
+        "SELECT asset_id FROM collection_assets WHERE collection_id = ?", (collection_id,))}
+    rows = [r for r in rows
+            if q in r["title"]
+            and (collection_id is None or r["id"] in members)
+            and set(tags) <= tag_sets.get(r["id"], set())
+            and not set(exclude_tags) & tag_sets.get(r["id"], set())
+            and (media_type is None or r["media_type"] == media_type)]
+    key, reverse = {
+        "newest": (lambda r: (r["created_at"], r["id"]), True),
+        "oldest": (lambda r: (r["created_at"], r["id"]), False),
+        "name": (lambda r: (r["title"], r["id"]), False),
+        "largest": (lambda r: (r["size"], r["id"]), True),
+    }[sort]
+    return [r["id"] for r in sorted(rows, key=key, reverse=reverse)]
+
+
+FILTERS = [
+    dict(tags=["rare"]),
+    dict(tags=["common"]),
+    dict(tags=["common", "half"]),
+    dict(tags=["half", "rare"]),
+    dict(tags=["unused"]),
+    dict(tags=["no-such-tag"]),
+    dict(tags=["common", "no-such-tag"]),
+    dict(exclude_tags=["half"]),
+    dict(exclude_tags=["no-such-tag"]),
+    dict(tags=["common"], exclude_tags=["half"]),
+    dict(tags=["rare"], exclude_tags=["half", "no-such-tag"]),
+    dict(tags=["common"], media_type="video"),
+    dict(tags=["half"], exclude_tags=["rare"], media_type="image"),
+    dict(q="harbor"),
+    dict(q="harbor", tags=["common"]),
+    dict(q="harbor", tags=["rare"]),
+    dict(q="harbor", tags=["common"], exclude_tags=["half"], media_type="image"),
+    dict(collection_id=1),
+    dict(collection_id=2, tags=["common"]),
+    dict(collection_id=1, tags=["rare"]),
+    dict(collection_id=1, exclude_tags=["half"]),
+    dict(collection_id=999),
+    dict(q="harbor", collection_id=1, tags=["common", "half"], exclude_tags=["rare"]),
+    dict(q="harbor", collection_id=2),
+]
+
+# What counts as "few" decides whether a page walks the sort index and whether
+# keyword hits are counted before choosing the starting list. -1: nothing is
+# few, so every page walks. 5: only the 3-asset tag and the 2-asset collection
+# are few. Huge: everything is few, so no page walks.
+THRESHOLDS = [-1, 5, 10 ** 9]
+
+
+@pytest.mark.parametrize("threshold", THRESHOLDS)
+@pytest.mark.parametrize("filters, sort", [
+    (f, s) for f, s in itertools.product(FILTERS, ["newest", "name"])
+] + [(FILTERS[2], "oldest"), (FILTERS[2], "largest")])
+def test_tag_filter_phrasings_agree_with_brute_force(catalog, monkeypatch, threshold, filters, sort):
+    monkeypatch.setattr(search, "_FEW_MATCHES", threshold)
+    expected = _brute_force(catalog, sort=sort, **filters)
+
+    listed, offset = [], 0
+    while True:
+        page = search.search(sort=sort, limit=7, offset=offset, **filters)
+        assert page["total"] == len(expected)
+        listed += [i["id"] for i in page["items"]]
+        offset += 7
+        if not page["items"]:
+            break
+    assert listed == expected
+    assert [r["id"] for r in search.export_rows(sort=sort, **filters)] == expected
+
+
+TAG_LIST = "a.id IN (SELECT x.asset_id FROM asset_tags"
+COLLECTION_LIST = "a.id IN (SELECT ca.asset_id FROM collection_assets"
+KEYWORD_LEADS = " a.id IN (SELECT rowid FROM asset_fts"
+
+
+def test_query_starts_from_the_smallest_known_list(catalog, monkeypatch):
+    monkeypatch.setattr(search, "_FEW_MATCHES", 5)
+    where = lambda **kw: " " + search.build_where(**kw)[0]  # noqa: E731
+
+    # Rarest tag leads; the other tag is probed.
+    sql = where(tags=["common", "rare"])
+    assert sql.count(TAG_LIST) == 1 and sql.count("EXISTS") == 1
+    # Collection "tiny" (2) is smaller than tag "common"; "big" is larger than "rare".
+    assert COLLECTION_LIST in where(tags=["common"], collection_id=2)
+    assert TAG_LIST in where(tags=["rare"], collection_id=1)
+    assert COLLECTION_LIST not in where(tags=["rare"], collection_id=1)
+    # With a keyword, a known-small list leads without counting the hits...
+    sql = where(q="harbor", tags=["rare"])
+    assert TAG_LIST in sql and "+a.id IN (SELECT rowid FROM asset_fts" in sql
+    # ...otherwise the hits are counted and the smallest of all lists leads:
+    # 15 assets say harbor, "big" holds about 20, "common" is on most.
+    sql = where(q="harbor", tags=["common"], collection_id=1)
+    assert KEYWORD_LEADS in sql and TAG_LIST not in sql and COLLECTION_LIST not in sql
+    monkeypatch.setattr(search, "_FEW_MATCHES", 1)
+    sql = where(q="harbor", collection_id=2)
+    assert COLLECTION_LIST in sql and "+a.id IN (SELECT rowid FROM asset_fts" in sql
+    # A lead list keeps status and media type out of index selection.
+    assert "+a.status" in where(tags=["rare"], media_type="image")
+    assert "+a.media_type" in where(tags=["rare"], media_type="image")
+    # No list at all: status stays usable.
+    assert where(media_type="image").strip().startswith("a.status = ?")
+
+
+def test_per_row_phrasing_has_no_lead_list(catalog):
+    sql, _ = search.build_where(q="harbor", tags=["rare", "common"], exclude_tags=["half"],
+                                collection_id=1, per_row=True)
+    assert sql.startswith("a.status = ?")
+    assert TAG_LIST not in sql and COLLECTION_LIST not in sql
+    assert "+a.id IN (SELECT rowid FROM asset_fts" in sql
+    assert "NOT IN" not in sql
+
+
+def test_rare_tag_page_reads_only_that_tags_assets(catalog):
+    """The point of starting from the tag: the plan must not go through
+    every asset of the status."""
+    where, params = search.build_where(tags=["rare"])
+    plan = [r[3] for r in catalog.execute(
+        f"EXPLAIN QUERY PLAN SELECT a.* FROM assets a WHERE {where} "
+        f"ORDER BY {search.SORTS['newest']} LIMIT 24", params)]
+    on_assets = [line for line in plan if " a " in f" {line} " and "asset_tags" not in line]
+    assert on_assets and all("PRIMARY KEY" in line for line in on_assets), plan
+    assert any("idx_asset_tags_tag" in line for line in plan), plan
