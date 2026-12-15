@@ -220,16 +220,19 @@ def more_like(asset_id: int, limit: int = 12) -> list[dict]:
 
 
 def _facets(status: str) -> dict:
+    # Both facets read count tables that triggers keep exact (see db.SCHEMA),
+    # so a list request no longer re-aggregates assets and asset_tags.
     conn = get_conn()
     media = conn.execute(
-        "SELECT media_type, COUNT(*) c FROM assets WHERE status = ? GROUP BY media_type ORDER BY c DESC",
+        """SELECT media_type, n AS c FROM media_counts
+           WHERE status = ? AND n > 0 ORDER BY n DESC, media_type""",
         (status,),
     ).fetchall()
     tags = conn.execute(
-        """SELECT t.name, COUNT(*) c FROM tags t
-           JOIN asset_tags at ON at.tag_id = t.id
-           JOIN assets a ON a.id = at.asset_id AND a.status = ?
-           GROUP BY t.name ORDER BY c DESC LIMIT 25""",
+        """SELECT t.name, c.n AS c FROM tag_counts c
+           JOIN tags t ON t.id = c.tag_id
+           WHERE c.status = ? AND c.n > 0
+           ORDER BY c.n DESC, t.name LIMIT 25""",
         (status,),
     ).fetchall()
     return {

@@ -1,0 +1,169 @@
+"""Tests for the changes that keep list requests fast on a large catalog.
+
+The facet count tables (tag_counts, media_counts) must always equal a
+recount from the base tables, whatever writes happened.
+"""
+import uuid
+
+import pytest
+
+from keepstack import ingest, search
+from keepstack.db import get_conn, init_db, rebuild_facet_counts
+
+TAGS = ["common", "half", "rare", "internal", "unused"]
+MEDIA = ["image", "video", None]
+
+
+def _wipe_catalog() -> None:
+    conn = get_conn()
+    for table in ("collection_assets", "asset_tags", "asset_custom_values", "asset_metadata",
+                  "asset_versions", "assets", "collections", "tags", "asset_fts"):
+        conn.execute(f"DELETE FROM {table}")
+    conn.commit()
+
+
+def _add_asset(conn, i: int, *, status="active", media="image", tags=()) -> int:
+    # created_at runs against id order and repeats, so sort order is not id order.
+    created = f"2026-01-{28 - (i % 7):02d}T00:00:00+00:00"
+    cur = conn.execute(
+        """INSERT INTO assets (uuid, sha256, filename, media_type, size, title, status,
+                               storage_key, created_at, updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?)""",
+        (str(uuid.uuid4()), f"{i:064x}", f"f{i}.jpg", media, (i * 37) % 11,
+         f"title {i % 5}" + (" harbor" if i % 4 == 1 else ""),
+         status, f"k{i}", created, created))
+    for name in tags:
+        tid = conn.execute("SELECT id FROM tags WHERE name = ?", (name,)).fetchone()["id"]
+        conn.execute("INSERT OR IGNORE INTO asset_tags (asset_id, tag_id) VALUES (?,?)",
+                     (cur.lastrowid, tid))
+    return cur.lastrowid
+
+
+@pytest.fixture(scope="module")
+def catalog():
+    """60 assets: 'common' on most, 'half' on every other, 'rare' on three;
+    a third of them in collection "big", two in "tiny"; a quarter say harbor."""
+    init_db()
+    _wipe_catalog()
+    conn = get_conn()
+    conn.executemany("INSERT INTO tags (name) VALUES (?)", [(t,) for t in TAGS])
+    for i in range(1, 61):
+        tags = [t for t, on in (("common", i % 10 != 0), ("half", i % 2 == 0),
+                                ("rare", i in (7, 20, 41)), ("internal", i % 6 == 0)) if on]
+        _add_asset(conn, i, status="deleted" if i % 13 == 0 else "active",
+                   media=MEDIA[i % 3], tags=tags)
+    for cid, name, members in ((1, "big", range(3, 61, 3)), (2, "tiny", (5, 9))):
+        conn.execute("INSERT INTO collections (id, uuid, name, created_at) VALUES (?,?,?,?)",
+                     (cid, str(uuid.uuid4()), name, "2026-01-01"))
+        conn.executemany("INSERT INTO collection_assets (collection_id, asset_id) VALUES (?,?)",
+                         [(cid, m) for m in members])
+    conn.commit()
+    for i in range(1, 61):
+        ingest.reindex_fts(i)
+    return conn
+
+
+# --------------------------------------------------------------------------
+# Facet count tables
+# --------------------------------------------------------------------------
+def _recount(conn) -> tuple[dict, dict]:
+    tags = {(r[0], r[1]): r[2] for r in conn.execute(
+        """SELECT a.status, at.tag_id, COUNT(*) FROM asset_tags at
+           JOIN assets a ON a.id = at.asset_id GROUP BY a.status, at.tag_id""")}
+    media = {(r[0], r[1]): r[2] for r in conn.execute(
+        "SELECT status, media_type, COUNT(*) FROM assets GROUP BY status, media_type")}
+    return tags, media
+
+
+def _stored(conn) -> tuple[dict, dict]:
+    tags = {(r[0], r[1]): r[2] for r in conn.execute(
+        "SELECT status, tag_id, n FROM tag_counts WHERE n != 0")}
+    media_rows = conn.execute("SELECT status, media_type, n FROM media_counts WHERE n != 0").fetchall()
+    media = {(r[0], r[1]): r[2] for r in media_rows}
+    assert len(media) == len(media_rows), "duplicate (status, media_type) row in media_counts"
+    return tags, media
+
+
+def _tag_id(conn, name: str) -> int:
+    return conn.execute("SELECT id FROM tags WHERE name = ?", (name,)).fetchone()["id"]
+
+
+def test_counts_match_after_bulk_load(catalog):
+    assert _stored(catalog) == _recount(catalog)
+
+
+WRITES = {
+    "tag added": lambda c: c.execute(
+        "INSERT OR IGNORE INTO asset_tags (asset_id, tag_id) VALUES (?,?)", (1, _tag_id(c, "rare"))),
+    "same tag added again is ignored": lambda c: c.execute(
+        "INSERT OR IGNORE INTO asset_tags (asset_id, tag_id) VALUES (?,?)", (1, _tag_id(c, "rare"))),
+    "tag removed": lambda c: c.execute(
+        "DELETE FROM asset_tags WHERE asset_id = ? AND tag_id = ?", (2, _tag_id(c, "half"))),
+    "asset soft-deleted": lambda c: c.execute("UPDATE assets SET status = 'deleted' WHERE id = 4"),
+    "asset restored": lambda c: c.execute("UPDATE assets SET status = 'active' WHERE id = 13"),
+    "status rewritten to the same value": lambda c: c.execute(
+        "UPDATE assets SET status = 'active' WHERE id = 5"),
+    "media type changed": lambda c: c.execute("UPDATE assets SET media_type = 'audio' WHERE id = 6"),
+    "media type cleared": lambda c: c.execute("UPDATE assets SET media_type = NULL WHERE id = 8"),
+    "media type set from NULL": lambda c: c.execute("UPDATE assets SET media_type = 'image' WHERE id = 3"),
+    "link re-pointed to another tag": lambda c: c.execute(
+        "UPDATE asset_tags SET tag_id = ? WHERE asset_id = ? AND tag_id = ?",
+        (_tag_id(c, "unused"), 9, _tag_id(c, "common"))),
+    "active asset hard-deleted": lambda c: c.execute("DELETE FROM assets WHERE id = 12"),
+    "deleted asset hard-deleted": lambda c: c.execute("DELETE FROM assets WHERE id = 26"),
+    "tag deleted": lambda c: c.execute("DELETE FROM tags WHERE name = 'internal'"),
+    "asset added with tags": lambda c: _add_asset(c, 200, media=None, tags=["rare", "half"]),
+}
+
+
+@pytest.mark.parametrize("name", list(WRITES))
+def test_counts_follow_every_kind_of_write(catalog, name):
+    # Runs in declaration order on purpose: each write lands on the state the
+    # previous ones left, and the counts must match the recount every time.
+    WRITES[name](catalog)
+    catalog.commit()
+    assert _stored(catalog) == _recount(catalog)
+
+
+def test_counts_never_go_negative(catalog):
+    assert catalog.execute("SELECT COUNT(*) FROM tag_counts WHERE n < 0").fetchone()[0] == 0
+    assert catalog.execute("SELECT COUNT(*) FROM media_counts WHERE n < 0").fetchone()[0] == 0
+
+
+def test_rolled_back_write_leaves_counts_unchanged(catalog):
+    before = _stored(catalog)
+    catalog.execute("UPDATE assets SET status = 'deleted' WHERE status = 'active'")
+    catalog.rollback()
+    assert _stored(catalog) == before == _recount(catalog)
+
+
+def test_facets_report_the_recounted_numbers(catalog):
+    tags, media = _recount(catalog)
+    names = {r["id"]: r["name"] for r in catalog.execute("SELECT id, name FROM tags")}
+    facets = search._facets("active")
+    assert {f["value"]: f["count"] for f in facets["tags"]} == {
+        names[tid]: n for (status, tid), n in tags.items() if status == "active"}
+    assert {f["value"]: f["count"] for f in facets["media_types"]} == {
+        mt: n for (status, mt), n in media.items() if status == "active"}
+    counts = [f["count"] for f in facets["tags"]]
+    assert counts == sorted(counts, reverse=True)
+
+
+def test_existing_database_gets_its_counts_built_once(catalog):
+    """A database from before the count tables existed has neither counts
+    nor the marker; init_db() must build them."""
+    expected = _recount(catalog)
+    catalog.execute("DELETE FROM tag_counts")
+    catalog.execute("DELETE FROM media_counts")
+    catalog.execute("DELETE FROM schema_meta WHERE key = 'facet_counts_built'")
+    catalog.commit()
+    init_db()
+    assert _stored(catalog) == expected
+
+
+def test_rebuild_repairs_wrong_counts(catalog):
+    catalog.execute("UPDATE tag_counts SET n = n + 5")
+    catalog.execute("UPDATE media_counts SET n = 0")
+    rebuild_facet_counts(catalog)
+    catalog.commit()
+    assert _stored(catalog) == _recount(catalog)
