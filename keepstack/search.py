@@ -19,20 +19,13 @@ from .db import get_conn
 # Predicate that matches nothing, used when the filters contradict each other.
 _NO_MATCH = ("0", [])
 
-# Up to this many rows is "few": cheap to fetch and sort in full.
-#
-# A page whose total is larger is read by walking the sort index and testing
-# each row, because the page fills after a short walk. With fewer matches
-# that walk could cross the whole catalog, so the page starts from an id
-# list instead, as the count does.
-#
-# Measured on 200k assets: for a tag on 86 assets, starting from the tag
-# took 0.1 ms and walking the sort index 14 to 130 ms; for a tag on 20k
-# assets, 45 ms and 0.1 ms. The two meet at a few thousand rows.
+# A page over more matches than this is read by walking the sort index and
+# testing each row; it fills after a short walk. Over fewer, that walk could
+# cross the whole catalog, so the page starts from an id list like the count
+# does. Measured on 200k assets, the two approaches meet at a few thousand
+# rows: a tag on 86 assets took 0.1 ms from its list and 14 to 130 ms
+# walking; a tag on 20k assets took 45 ms and 0.1 ms.
 _FEW_MATCHES = 2_000
-
-# One primary-key probe on asset_tags for the row at hand.
-_HAS_TAG = "EXISTS (SELECT 1 FROM asset_tags x WHERE x.asset_id = a.id AND x.tag_id = ?)"
 
 # Every ordering ends on the primary key so the order is total: rows with the
 # same created_at (bulk imports, seeds) keep a fixed position and LIMIT/OFFSET
@@ -122,131 +115,83 @@ def build_where(*, q: str = "", media_type: Optional[str] = None,
 
     Tags are matched on their full name through the tags table, never via
     FTS: the FTS tokenizer splits ``campaign-2025`` into ``campaign`` and
-    ``2025`` and would match a search for ``campaign``. Names are resolved
-    to ids here, so the predicates only touch asset_tags.
+    ``2025`` and would match a search for ``campaign``.
 
-    The same conditions can be phrased two ways. Which rows match is
-    identical; what differs is where SQLite starts reading:
-
-    * default: start from the smallest id list (the assets of a tag, of a
-      collection, or the keyword hits) and test the other conditions on
-      those rows.
-      Right for anything that visits every match: a count, an export, or a
-      page over few matches.
-    * ``per_row``: walk assets in the caller's sort order and test every
-      condition on each row. Right for a page over many matches, which
-      fills after a short walk.
-
-    SQLite cannot make this choice well by itself: the application never
-    runs ANALYZE, so the planner has no idea that one tag covers half the
-    catalog and another fifty rows. The unary ``+`` below is SQLite's way
-    to keep a term out of index selection; it pins the starting point
-    without changing the result.
+    ``per_row`` never changes which rows match, only where SQLite starts
+    reading. By default that is the smallest id list (a tag's assets, a
+    collection's, or the keyword hits), which suits whatever visits every
+    match. With ``per_row`` it is the caller's sort index, each row being
+    tested in turn, which suits a page over many matches. The unary ``+``
+    keeps a term out of index selection and so pins that choice: the
+    application never runs ANALYZE, so SQLite cannot tell a tag on half the
+    catalog from one on fifty rows.
     """
     include = normalize_tags(tags)
     exclude = normalize_tags(exclude_tags)
     if set(include) & set(exclude):
         return _NO_MATCH
+    fts = _fts_query(q) if q.strip() else None
+    if fts == "":
+        # Non-blank input with nothing searchable ("!!!", "()") would
+        # produce an empty MATCH, which is an FTS5 syntax error.
+        return _NO_MATCH
 
-    fts = None
-    if q.strip():
-        fts = _fts_query(q)
-        if not fts:
-            # Non-blank input with nothing searchable ("!!!", "()") would
-            # produce an empty MATCH, which is an FTS5 syntax error.
-            return _NO_MATCH
-
-    known = _resolve_tags([*include, *exclude], status) if include or exclude else {}
+    conn = get_conn()
+    known = {r["name"]: (r["used"], r["id"]) for r in conn.execute(
+        f"""SELECT t.name, t.id, COALESCE(c.n, 0) AS used FROM tags t
+            LEFT JOIN tag_counts c ON c.tag_id = t.id AND c.status = ?
+            WHERE t.name IN ({",".join("?" * len(include + exclude))})""",
+        [status, *include, *exclude])}
     if any(name not in known for name in include):
         return _NO_MATCH  # no asset can carry a tag that does not exist
-    # Rarest first. The sizes gathered below only choose the starting list;
-    # whether a row matches is always decided against the base tables.
-    wanted = sorted((known[name] for name in include), key=lambda t: t[1])
-    unwanted = [known[name][0] for name in exclude if name in known]
+    wanted = [tag_id for _used, tag_id in sorted(known[name] for name in include)]  # rarest first
+    unwanted = [known[name][1] for name in exclude if name in known]
 
-    lead = None  # the id list to start from: "tag", "collection" or "fts"
-    if not per_row:
-        sized = []
-        if wanted:
-            sized.append((wanted[0][1], "tag"))
-        if collection_id is not None:
-            sized.append((_collection_size(collection_id), "collection"))
-        if fts and not sized:
-            lead = "fts"
-        elif fts and min(sized)[0] > _FEW_MATCHES:
-            # Counting keyword hits costs a pass over the FTS index, so it is
-            # only done when no tag or collection is known to be small.
-            sized.append((_keyword_hits(fts), "fts"))
-        if sized:
-            lead = min(sized)[1]
-    # With a lead list, or when walking the sort index, status and media type
-    # must not pull SQLite onto one of their indexes; otherwise they are what
-    # it should use.
-    plus = "+" if lead or per_row else ""
+    # Sizes only choose the starting list. Whether a row matches is always
+    # decided against the base tables.
+    lists = []
+    if wanted and not per_row:
+        lists.append((min(known[name][0] for name in include), "tag"))
+    if collection_id is not None and not per_row:
+        lists.append((conn.execute("SELECT COUNT(*) FROM collection_assets WHERE collection_id = ?",
+                                   (collection_id,)).fetchone()[0], "collection"))
+    if fts and not per_row:  # counted only when it has a rival
+        lists.append((conn.execute("SELECT COUNT(*) FROM asset_fts WHERE asset_fts MATCH ?",
+                                   (fts,)).fetchone()[0] if lists else 0, "fts"))
+    lead = min(lists)[1] if lists else None
+    pin = "+" if lead or per_row else ""
 
-    where = [f"{plus}a.status = ?"]
+    where = [f"{pin}a.status = ?"]
     params: list = [status]
     if fts:
-        # Evaluated once either way; as the lead it is looked up by rowid,
-        # otherwise ("+a.id") it is only a membership test.
-        col = "a.id" if lead == "fts" else "+a.id"
-        where.append(f"{col} IN (SELECT rowid FROM asset_fts WHERE asset_fts MATCH ?)")
+        where.append(f"{'' if lead == 'fts' else '+'}a.id IN "
+                     "(SELECT rowid FROM asset_fts WHERE asset_fts MATCH ?)")
         params.append(fts)
     if media_type:
-        where.append(f"{plus}a.media_type = ?")
+        where.append(f"{pin}a.media_type = ?")
         params.append(media_type)
-    for i, (tag_id, _used) in enumerate(wanted):
-        if lead == "tag" and i == 0:
-            where.append("a.id IN (SELECT x.asset_id FROM asset_tags x WHERE x.tag_id = ?)")
-        else:
-            where.append(_HAS_TAG)
+    for i, tag_id in enumerate(wanted):
+        where.append("a.id IN (SELECT x.asset_id FROM asset_tags x WHERE x.tag_id = ?)"
+                     if lead == "tag" and i == 0 else
+                     "EXISTS (SELECT 1 FROM asset_tags x WHERE x.asset_id = a.id AND x.tag_id = ?)")
         params.append(tag_id)
     if unwanted:
         marks = ",".join("?" * len(unwanted))
-        if lead or per_row:
-            where.append(f"NOT EXISTS (SELECT 1 FROM asset_tags x "
-                         f"WHERE x.asset_id = a.id AND x.tag_id IN ({marks}))")
-        else:
-            # No lead list: every asset of the status is tested, in whatever
-            # order the index SQLite picks yields them. One id list built up
-            # front costs the same in any order, where per-row probes in
-            # random order were ten times slower. asset_id is NOT NULL, so
-            # NOT IN is safe.
-            where.append(f"a.id NOT IN (SELECT x.asset_id FROM asset_tags x "
-                         f"WHERE x.tag_id IN ({marks}))")
+        # With no starting point pinned, every asset of the status is tested
+        # in whatever order SQLite's index yields. Per-row probes in random
+        # order were ten times slower than one id list built up front.
+        # asset_id is NOT NULL, so NOT IN is safe.
+        where.append(f"NOT EXISTS (SELECT 1 FROM asset_tags x "
+                     f"WHERE x.asset_id = a.id AND x.tag_id IN ({marks}))" if pin else
+                     f"a.id NOT IN (SELECT x.asset_id FROM asset_tags x WHERE x.tag_id IN ({marks}))")
         params.extend(unwanted)
     if collection_id is not None:
-        if lead == "collection":
-            where.append("a.id IN (SELECT ca.asset_id FROM collection_assets ca "
-                         "WHERE ca.collection_id = ?)")
-        else:
-            where.append("EXISTS (SELECT 1 FROM collection_assets ca "
-                         "WHERE ca.asset_id = a.id AND ca.collection_id = ?)")
+        where.append("a.id IN (SELECT ca.asset_id FROM collection_assets ca WHERE ca.collection_id = ?)"
+                     if lead == "collection" else
+                     "EXISTS (SELECT 1 FROM collection_assets ca "
+                     "WHERE ca.asset_id = a.id AND ca.collection_id = ?)")
         params.append(collection_id)
     return " AND ".join(where), params
-
-
-def _keyword_hits(fts: str) -> int:
-    return get_conn().execute(
-        "SELECT COUNT(*) FROM asset_fts WHERE asset_fts MATCH ?", (fts,)).fetchone()[0]
-
-
-def _collection_size(collection_id: int) -> int:
-    return get_conn().execute(
-        "SELECT COUNT(*) FROM collection_assets WHERE collection_id = ?", (collection_id,)
-    ).fetchone()[0]
-
-
-def _resolve_tags(names: list[str], status: str) -> dict[str, tuple[int, int]]:
-    """Map each existing tag name to (id, number of ``status`` assets using it)."""
-    marks = ",".join("?" * len(names))
-    rows = get_conn().execute(
-        f"""SELECT t.name, t.id, COALESCE(c.n, 0) AS used FROM tags t
-            LEFT JOIN tag_counts c ON c.tag_id = t.id AND c.status = ?
-            WHERE t.name IN ({marks})""",
-        [status, *names],
-    )
-    return {r["name"]: (r["id"], r["used"]) for r in rows}
 
 
 def export_rows(
@@ -329,11 +274,10 @@ def more_like(asset_id: int, limit: int = 12) -> list[dict]:
 
 
 def _facets(status: str) -> dict:
-    # Both facets read count tables that triggers keep exact (see db.SCHEMA),
-    # so a list request no longer re-aggregates assets and asset_tags.
+    # Both facets read count tables that triggers keep exact (see db.SCHEMA).
     conn = get_conn()
     media = conn.execute(
-        """SELECT media_type, n AS c FROM media_counts
+        """SELECT NULLIF(media_type, '') AS media_type, n AS c FROM media_counts
            WHERE status = ? AND n > 0 ORDER BY n DESC, media_type""",
         (status,),
     ).fetchall()

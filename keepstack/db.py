@@ -126,101 +126,67 @@ CREATE TABLE IF NOT EXISTS asset_tags (
 -- way ("assets of a tag"), which needs its own covering index.
 CREATE INDEX IF NOT EXISTS idx_asset_tags_tag ON asset_tags (tag_id, asset_id);
 
--- Per-status tag usage, kept exact by the triggers below so the tag facet
--- reads one small table instead of joining asset_tags to assets on every
--- list request. Rows may sit at n = 0; readers filter them out.
+-- Facet counts per status, kept equal to a recount by the triggers below,
+-- so a list request reads two small tables instead of aggregating assets
+-- and asset_tags. Rows may sit at n = 0; '' stands for a NULL media type.
 CREATE TABLE IF NOT EXISTS tag_counts (
     status TEXT    NOT NULL,
-    tag_id INTEGER NOT NULL,
+    tag_id INTEGER NOT NULL REFERENCES tags (id) ON DELETE CASCADE,
     n      INTEGER NOT NULL,
-    PRIMARY KEY (status, tag_id),
-    FOREIGN KEY (tag_id) REFERENCES tags (id) ON DELETE CASCADE
+    PRIMARY KEY (status, tag_id)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS media_counts (
+    status     TEXT    NOT NULL,
+    media_type TEXT    NOT NULL,
+    n          INTEGER NOT NULL,
+    PRIMARY KEY (status, media_type)
 ) WITHOUT ROWID;
 
-CREATE TRIGGER IF NOT EXISTS trg_asset_tags_count_ins AFTER INSERT ON asset_tags
+CREATE TRIGGER IF NOT EXISTS trg_count_tag_added AFTER INSERT ON asset_tags
 BEGIN
     INSERT INTO tag_counts (status, tag_id, n)
     SELECT status, NEW.tag_id, 1 FROM assets WHERE id = NEW.asset_id
     ON CONFLICT (status, tag_id) DO UPDATE SET n = n + 1;
 END;
-
-CREATE TRIGGER IF NOT EXISTS trg_asset_tags_count_del AFTER DELETE ON asset_tags
+CREATE TRIGGER IF NOT EXISTS trg_count_tag_removed AFTER DELETE ON asset_tags
 BEGIN
     UPDATE tag_counts SET n = n - 1
-    WHERE tag_id = OLD.tag_id
-      AND status = (SELECT status FROM assets WHERE id = OLD.asset_id);
+    WHERE tag_id = OLD.tag_id AND status = (SELECT status FROM assets WHERE id = OLD.asset_id);
 END;
-
--- Re-pointing a link row is not something the app does, but if it ever
--- happens the counts must follow.
-CREATE TRIGGER IF NOT EXISTS trg_asset_tags_count_upd
-AFTER UPDATE OF asset_id, tag_id ON asset_tags
+-- A link is counted when inserted and when deleted; editing it in place
+-- would bypass both.
+CREATE TRIGGER IF NOT EXISTS trg_count_tag_fixed BEFORE UPDATE OF asset_id, tag_id ON asset_tags
 BEGIN
-    UPDATE tag_counts SET n = n - 1
-    WHERE tag_id = OLD.tag_id
-      AND status = (SELECT status FROM assets WHERE id = OLD.asset_id);
-    INSERT INTO tag_counts (status, tag_id, n)
-    SELECT status, NEW.tag_id, 1 FROM assets WHERE id = NEW.asset_id
-    ON CONFLICT (status, tag_id) DO UPDATE SET n = n + 1;
+    SELECT RAISE(ABORT, 'asset_tags rows are replaced, not edited');
 END;
-
--- Soft delete / restore moves every tag of the asset to the other status.
-CREATE TRIGGER IF NOT EXISTS trg_assets_count_status
-AFTER UPDATE OF status ON assets WHEN OLD.status IS NOT NEW.status
+CREATE TRIGGER IF NOT EXISTS trg_count_asset_added AFTER INSERT ON assets
 BEGIN
+    INSERT INTO media_counts (status, media_type, n)
+    VALUES (NEW.status, COALESCE(NEW.media_type, ''), 1)
+    ON CONFLICT (status, media_type) DO UPDATE SET n = n + 1;
+END;
+-- Soft delete, restore or reclassification moves the asset's contribution.
+CREATE TRIGGER IF NOT EXISTS trg_count_asset_changed AFTER UPDATE OF status, media_type ON assets
+WHEN OLD.status IS NOT NEW.status OR OLD.media_type IS NOT NEW.media_type
+BEGIN
+    UPDATE media_counts SET n = n - 1
+    WHERE status = OLD.status AND media_type = COALESCE(OLD.media_type, '');
+    INSERT INTO media_counts (status, media_type, n)
+    VALUES (NEW.status, COALESCE(NEW.media_type, ''), 1)
+    ON CONFLICT (status, media_type) DO UPDATE SET n = n + 1;
     UPDATE tag_counts SET n = n - 1
-    WHERE status = OLD.status
-      AND tag_id IN (SELECT tag_id FROM asset_tags WHERE asset_id = NEW.id);
+    WHERE status = OLD.status AND tag_id IN (SELECT tag_id FROM asset_tags WHERE asset_id = NEW.id);
     INSERT INTO tag_counts (status, tag_id, n)
     SELECT NEW.status, tag_id, 1 FROM asset_tags WHERE asset_id = NEW.id
     ON CONFLICT (status, tag_id) DO UPDATE SET n = n + 1;
 END;
-
--- Hard delete: remove the links while the asset row (and so its status) is
--- still readable. Left to ON DELETE CASCADE, the link rows would go after
--- the asset and trg_asset_tags_count_del could no longer tell which status
--- to decrement.
-CREATE TRIGGER IF NOT EXISTS trg_assets_count_del BEFORE DELETE ON assets
+-- Hard delete: unlink the tags while the asset's status can still be read.
+-- The foreign-key cascade would unlink them after the row is gone.
+CREATE TRIGGER IF NOT EXISTS trg_count_asset_removed BEFORE DELETE ON assets
 BEGIN
     DELETE FROM asset_tags WHERE asset_id = OLD.id;
-END;
-
--- Assets per (status, media type) for the media-type facet, kept exact the
--- same way. media_type may be NULL, hence IS instead of = and no primary key.
-CREATE TABLE IF NOT EXISTS media_counts (
-    status     TEXT    NOT NULL,
-    media_type TEXT,
-    n          INTEGER NOT NULL
-);
-
-CREATE TRIGGER IF NOT EXISTS trg_assets_media_ins AFTER INSERT ON assets
-BEGIN
-    INSERT INTO media_counts (status, media_type, n)
-    SELECT NEW.status, NEW.media_type, 0
-    WHERE NOT EXISTS (SELECT 1 FROM media_counts
-                      WHERE status = NEW.status AND media_type IS NEW.media_type);
-    UPDATE media_counts SET n = n + 1
-    WHERE status = NEW.status AND media_type IS NEW.media_type;
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_assets_media_del AFTER DELETE ON assets
-BEGIN
     UPDATE media_counts SET n = n - 1
-    WHERE status = OLD.status AND media_type IS OLD.media_type;
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_assets_media_upd
-AFTER UPDATE OF status, media_type ON assets
-WHEN OLD.status IS NOT NEW.status OR OLD.media_type IS NOT NEW.media_type
-BEGIN
-    UPDATE media_counts SET n = n - 1
-    WHERE status = OLD.status AND media_type IS OLD.media_type;
-    INSERT INTO media_counts (status, media_type, n)
-    SELECT NEW.status, NEW.media_type, 0
-    WHERE NOT EXISTS (SELECT 1 FROM media_counts
-                      WHERE status = NEW.status AND media_type IS NEW.media_type);
-    UPDATE media_counts SET n = n + 1
-    WHERE status = NEW.status AND media_type IS NEW.media_type;
+    WHERE status = OLD.status AND media_type = COALESCE(OLD.media_type, '');
 END;
 
 CREATE TABLE IF NOT EXISTS collections (
@@ -334,19 +300,16 @@ def init_db() -> None:
     config.ensure_dirs()
     conn = get_conn()
     conn.executescript(SCHEMA)
-    conn.commit()
-    # A database created before the facet count tables existed already has
-    # assets and tag links but no counts for them. Build the counts once; the
-    # triggers keep them exact from then on.
+    # Counts are built once, for a database that predates the count tables.
+    # From then on the triggers keep them exact.
     if not conn.execute("SELECT 1 FROM schema_meta WHERE key = 'facet_counts_built'").fetchone():
-        with transaction():
-            rebuild_facet_counts(conn)
-            conn.execute("INSERT INTO schema_meta (key, value) VALUES ('facet_counts_built', '1')")
+        rebuild_facet_counts(conn)
+        conn.execute("INSERT INTO schema_meta (key, value) VALUES ('facet_counts_built', '1')")
+    conn.commit()
 
 
 def rebuild_facet_counts(conn: sqlite3.Connection) -> None:
-    """Recompute tag_counts and media_counts from the base tables.
-    The caller commits."""
+    """Recompute both count tables from the base tables. The caller commits."""
     conn.execute("DELETE FROM tag_counts")
     conn.execute(
         """INSERT INTO tag_counts (status, tag_id, n)
@@ -356,4 +319,4 @@ def rebuild_facet_counts(conn: sqlite3.Connection) -> None:
     conn.execute("DELETE FROM media_counts")
     conn.execute(
         """INSERT INTO media_counts (status, media_type, n)
-           SELECT status, media_type, COUNT(*) FROM assets GROUP BY status, media_type""")
+           SELECT status, COALESCE(media_type, ''), COUNT(*) FROM assets GROUP BY 1, 2""")
