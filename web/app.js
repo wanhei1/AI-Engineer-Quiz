@@ -195,6 +195,27 @@ async function loadLibrary() {
   renderPager();
 }
 
+// CSV export of every match. A plain link cannot carry the Bearer token,
+// so fetch the file with the token and hand the blob to the browser.
+$("#btn-export").addEventListener("click", async () => {
+  const btn = $("#btn-export");
+  btn.disabled = true; btn.textContent = "Exporting...";
+  try {
+    const res = await api("/api/assets/export?" + searchParams().toString());
+    const blob = await res.blob();
+    const name = /filename="([^"]+)"/.exec(res.headers.get("content-disposition") || "")?.[1] || "keepstack-export.csv";
+    const url = URL.createObjectURL(blob);
+    const a = Object.assign(document.createElement("a"), { href: url, download: name });
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    toast("CSV downloaded: " + name);
+  } catch (err) {
+    toast(err.message === "unauthorised" ? "Session expired, sign in again" : "Export failed, please try again", "err");
+  } finally {
+    btn.disabled = false; btn.textContent = "Export CSV";
+  }
+});
+
 function setListStatus(kind, message) {
   const box = $("#list-status");
   $("#grid").classList.toggle("loading", kind === "loading");
