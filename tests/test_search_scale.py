@@ -14,7 +14,7 @@ import uuid
 import pytest
 
 from keepstack import ingest, search
-from keepstack.db import get_conn, init_db, rebuild_facet_counts
+from keepstack.db import bulk_load, get_conn, init_db, rebuild_facet_counts
 
 
 def _add_asset(conn, i: int, *, status="active", media="image", tags=()) -> None:
@@ -130,6 +130,12 @@ def test_facets_report_the_recounted_numbers(catalog):
     assert counts == sorted(counts, reverse=True)
 
 
+def _derived_objects(conn) -> set:
+    return {r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE name LIKE 'trg_count_%' OR name IN "
+        "('idx_assets_title', 'idx_assets_size', 'idx_assets_media_status', 'idx_asset_tags_tag')")}
+
+
 def test_counts_are_built_for_a_database_that_has_none(catalog):
     """A database from before the count tables existed, or one whose counts
     went wrong: no marker means init_db() builds them."""
@@ -142,13 +148,30 @@ def test_counts_are_built_for_a_database_that_has_none(catalog):
     assert _stored(catalog) == expected
 
 
-def test_rebuild_repairs_wrong_counts(catalog):
-    expected = _recount(catalog)
-    catalog.execute("UPDATE tag_counts SET n = n + 5")
-    catalog.execute("UPDATE media_counts SET n = 0")
-    rebuild_facet_counts(catalog)
-    catalog.commit()
-    assert _stored(catalog) == expected
+def test_bulk_load_skips_the_triggers_and_rebuilds_once(catalog):
+    everything = _derived_objects(catalog)
+    assert len(everything) == 10
+    with bulk_load() as conn:
+        assert _derived_objects(conn) == set()
+        for i in range(200, 210):
+            _add_asset(conn, i, media=None, tags=["rare", "half"])
+    for i in range(200, 210):
+        ingest.reindex_fts(i)  # the filter tests below search these by keyword too
+    assert _derived_objects(catalog) == everything
+    assert _stored(catalog) == _recount(catalog)
+    assert catalog.execute("SELECT COUNT(*) FROM assets WHERE id >= 200").fetchone()[0] == 10
+
+
+def test_failed_bulk_load_rolls_back_and_restores_everything(catalog):
+    before = _stored(catalog)
+    with pytest.raises(RuntimeError):
+        with bulk_load() as conn:
+            _add_asset(conn, 300, tags=["rare"])
+            raise RuntimeError("source file was corrupt")
+    assert len(_derived_objects(catalog)) == 10
+    assert _stored(catalog) == before == _recount(catalog)
+    rebuild_facet_counts(catalog)  # and a rebuild from scratch agrees
+    assert _stored(catalog) == before
 
 
 # --------------------------------------------------------------------------

@@ -274,7 +274,7 @@ def more_like(asset_id: int, limit: int = 12) -> list[dict]:
 
 
 def _facets(status: str) -> dict:
-    # Both facets read count tables that triggers keep exact (see db.SCHEMA).
+    # Both facets read count tables that triggers keep exact (see db.DERIVED).
     conn = get_conn()
     media = conn.execute(
         """SELECT NULLIF(media_type, '') AS media_type, n AS c FROM media_counts
