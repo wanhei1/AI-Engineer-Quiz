@@ -76,11 +76,13 @@
 
 | 需求 | 测试（`tests/test_search_export.py`） |
 | --- | --- |
-| 组合筛选（关键词 + 集合 + 包含 + 排除） | `test_business_scenario_combined_filters` |
-| 标签整名匹配、大小写、去重、包含与排除冲突 | `test_tag_*` |
+| 组合筛选（关键词 + 集合 + 包含 + 排除 + 类型） | `test_business_scenario_combined_filters`、`test_each_condition_narrows_results`、`test_media_type_filter_combines_with_scenario` |
+| 标签整名匹配、大小写、去重、包含与排除冲突 | `test_tag_match_is_whole_name_not_fts_token`、`test_tag_case_whitespace_and_duplicates_are_normalised`、`test_tag_both_included_and_excluded_returns_nothing` |
 | 只返回 active | `test_only_active_assets` |
 | 有关键词时遵守排序 | `test_keyword_search_respects_sort` |
-| 多页结果、相同创建时间无重复无遗漏 | `test_paging_*` |
-| 非法分页参数、特殊字符 | `test_invalid_paging_params`、`test_special_character_queries` |
-| 导出与列表一致、表头、转义、零条、鉴权、路由 | `test_export_*` |
-| 修改后查询与导出反映变化 | `test_edits_*` |
+| 多页结果、相同创建时间无重复无遗漏 | `test_paging_with_equal_created_at_has_no_gaps_or_repeats`、`test_paging_is_repeatable`、`test_offset_past_the_end_returns_empty_page_with_total` |
+| 非法分页参数、特殊字符 | `test_invalid_paging_params_are_rejected`、`test_punctuation_only_query_returns_nothing_not_500`、`test_fts_syntax_characters_are_treated_as_text`、`test_cjk_keyword` |
+| 导出与列表一致、表头、转义、零条、鉴权、路由 | `test_export_*`（9 个） |
+| 修改后查询与导出反映变化 | `test_edits_*`（4 个） |
+
+前端行为（防抖期间切换条件、请求竞态、加载失败、窄屏）没有自动化测试，在真实浏览器里逐项走查，结果记录在 `SUBMISSION.md`。
