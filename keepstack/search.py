@@ -11,10 +11,13 @@ drill-down sidebar.
 """
 from __future__ import annotations
 
-from typing import Optional
+from typing import Iterable, Optional
 
 from . import ai
 from .db import get_conn
+
+# Predicate that matches nothing, used when the filters contradict each other.
+_NO_MATCH = ("0", [])
 
 SORTS = {
     "newest": "a.created_at DESC",
@@ -30,11 +33,24 @@ def _fts_query(q: str) -> str:
     return " ".join(f'"{t}"*' for t in terms)
 
 
+def normalize_tags(names: Iterable[Optional[str]]) -> list[str]:
+    """Apply the same normalisation tags get on write (strip + lower),
+    drop blanks and duplicates, keep first-seen order."""
+    out: list[str] = []
+    for name in names:
+        n = (name or "").strip().lower()
+        if n and n not in out:
+            out.append(n)
+    return out
+
+
 def search(
     *,
     q: str = "",
     media_type: Optional[str] = None,
     tag: Optional[str] = None,
+    tags: Iterable[str] = (),
+    exclude_tags: Iterable[str] = (),
     collection_id: Optional[int] = None,
     status: str = "active",
     sort: str = "newest",
@@ -48,8 +64,9 @@ def search(
     if mode == "semantic" and q.strip():
         return _semantic_search(q, media_type, status, limit, offset)
 
-    where_sql, params = _where(q=q, media_type=media_type, tag=tag,
-                               collection_id=collection_id, status=status)
+    where_sql, params = build_where(q=q, media_type=media_type, tags=[tag, *tags],
+                                    exclude_tags=exclude_tags,
+                                    collection_id=collection_id, status=status)
     if q.strip():
         order = ("(SELECT bm25(asset_fts) FROM asset_fts "
                  "WHERE asset_fts MATCH ? AND asset_fts.rowid = a.id)")
@@ -75,14 +92,25 @@ def search(
     }
 
 
-def _where(*, q: str, media_type: Optional[str], tag: Optional[str],
-           collection_id: Optional[int], status: str) -> tuple[str, list]:
+def build_where(*, q: str = "", media_type: Optional[str] = None,
+                tags: Iterable[Optional[str]] = (), exclude_tags: Iterable[Optional[str]] = (),
+                collection_id: Optional[int] = None, status: str = "active") -> tuple[str, list]:
     """Build the WHERE clause for keyword/filter search over ``assets a``.
 
     Every condition is a predicate on ``a`` (EXISTS / IN subqueries rather
     than joins), so the count query and the page query share it verbatim
-    and a row can never be duplicated by a one-to-many join.
+    and a row can never be duplicated by a one-to-many join. The CSV export
+    uses the same function, which is what keeps list and export consistent.
+
+    Tags are matched on their full name through the tags table, never via
+    FTS: the FTS tokenizer splits ``campaign-2025`` into ``campaign`` and
+    ``2025`` and would match a search for ``campaign``.
     """
+    include = normalize_tags(tags)
+    exclude = normalize_tags(exclude_tags)
+    if set(include) & set(exclude):
+        return _NO_MATCH
+
     where = ["a.status = ?"]
     params: list = [status]
     if q.strip():
@@ -91,11 +119,17 @@ def _where(*, q: str, media_type: Optional[str], tag: Optional[str],
     if media_type:
         where.append("a.media_type = ?")
         params.append(media_type)
-    if tag:
-        where.append("EXISTS (SELECT 1 FROM asset_tags at JOIN tags t ON t.id = at.tag_id "
-                     "WHERE at.asset_id = a.id AND t.name = ?)")
-        params.append(tag.lower())
-    if collection_id:
+    if include:
+        marks = ",".join("?" * len(include))
+        where.append(f"(SELECT COUNT(*) FROM asset_tags at JOIN tags t ON t.id = at.tag_id "
+                     f"WHERE at.asset_id = a.id AND t.name IN ({marks})) = ?")
+        params.extend([*include, len(include)])
+    if exclude:
+        marks = ",".join("?" * len(exclude))
+        where.append(f"NOT EXISTS (SELECT 1 FROM asset_tags at JOIN tags t ON t.id = at.tag_id "
+                     f"WHERE at.asset_id = a.id AND t.name IN ({marks}))")
+        params.extend(exclude)
+    if collection_id is not None:
         where.append("EXISTS (SELECT 1 FROM collection_assets ca "
                      "WHERE ca.asset_id = a.id AND ca.collection_id = ?)")
         params.append(collection_id)
