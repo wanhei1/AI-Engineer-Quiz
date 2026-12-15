@@ -125,8 +125,26 @@ button, input, select { font-family: inherit; font-size: inherit; }
   border: 1px solid var(--base-3); color: var(--text); border-radius: var(--radius-sm);
   padding: var(--s1) var(--s4) var(--s1) var(--s2); appearance: none; -webkit-appearance: none; cursor: pointer;
 }
-.chip { background: var(--accent-dim); color: var(--accent); padding: 6px var(--s2); border-radius: 999px; font-size: 13px; cursor: pointer; }
+.chip { background: var(--accent-dim); color: var(--accent); padding: 6px var(--s2); border-radius: 999px; font-size: 13px; cursor: pointer; border: none; }
 .chip::after { content: " \00d7"; }
+.chip:hover { background: rgba(77, 104, 214, 0.2); }
+label.inline { display: flex; align-items: center; gap: var(--s1); font-size: 13px; color: var(--muted); }
+
+/* ---------- search conditions ---------- */
+.filter-bar {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: var(--s2);
+  background: var(--base-1); border: 1px solid var(--base-3); border-radius: var(--radius);
+  padding: var(--s2); margin-bottom: var(--s2);
+}
+.filter-bar label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+.filter-bar input, .filter-bar select {
+  background: var(--base-0); border: 1px solid var(--base-3); color: var(--text);
+  padding: var(--s1) var(--s2); border-radius: var(--radius-sm); min-width: 0;
+}
+.active-filters { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1); margin-bottom: var(--s3); font-size: 13px; }
+.chip-warn { color: var(--danger); font-size: 13px; }
+.facet-scope { text-transform: none; letter-spacing: 0; font-weight: 400; }
+.facet-note { font-size: 12px; margin: 0; }
 
 /* ---------- grid ---------- */
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: var(--s3); }

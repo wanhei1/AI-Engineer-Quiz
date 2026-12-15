@@ -2,7 +2,9 @@
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const state = { token: localStorage.getItem("keepstack_token"), user: null,
-  q: "", mode: "keyword", media: null, tag: null, sort: "newest", collection: null };
+  // search conditions (keyword search only; the semantic entry is hidden)
+  q: "", media: null, collection: null, tags: [], exclude: [], sort: "newest",
+  collections: [] };
 
 // ---------- API helper ----------
 async function api(path, opts = {}) {
@@ -42,6 +44,7 @@ function enterApp() {
   $("#user-label").textContent = `${state.user.username} (${state.user.role})`;
   const isAdmin = state.user.role === "admin";
   $$(".admin-only").forEach(el => el.classList.toggle("hidden", !isAdmin));
+  loadFilterOptions();
   loadLibrary();
 }
 
@@ -59,27 +62,107 @@ $$(".nav-item").forEach(btn => btn.addEventListener("click", () => {
 }));
 
 // ---------- library / search ----------
+// Same normalisation the server applies to tag names (strip + lower).
+const normTag = (t) => (t || "").trim().toLowerCase();
+const hasConditions = () => !!(state.q.trim() || state.media || state.collection || state.tags.length || state.exclude.length);
+
+// Every condition change goes through here.
+function setConditions(mutate) {
+  clearTimeout(searchTimer);  // this load already includes any pending keyword
+  mutate(state);
+  syncControls();
+  loadLibrary();
+}
+
+// Query string for the current conditions.
+function searchParams() {
+  const p = new URLSearchParams({ q: state.q, sort: state.sort });
+  if (state.media) p.set("media_type", state.media);
+  if (state.collection) p.set("collection_id", state.collection);
+  state.tags.forEach(t => p.append("tags", t));
+  state.exclude.forEach(t => p.append("exclude_tags", t));
+  return p;
+}
+
+// The keyword is stored on every keystroke and only the request is
+// debounced, so changing another filter mid-typing keeps the keyword.
 let searchTimer;
-$("#search").addEventListener("input", (e) => { state.q = e.target.value; clearTimeout(searchTimer); searchTimer = setTimeout(loadLibrary, 250); });
-$("#search-mode").addEventListener("change", (e) => { state.mode = e.target.value; loadLibrary(); });
-$("#sort").addEventListener("change", (e) => { state.sort = e.target.value; loadLibrary(); });
-$("#active-filter").addEventListener("click", () => { state.media = null; state.tag = null; state.collection = null; loadLibrary(); });
+$("#search").addEventListener("input", (e) => {
+  state.q = e.target.value;
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => setConditions(() => {}), 250);
+});
+$("#sort").addEventListener("change", (e) => setConditions(s => { s.sort = e.target.value; }));
+$("#f-collection").addEventListener("change", (e) => setConditions(s => { s.collection = e.target.value || null; }));
+$("#f-media").addEventListener("change", (e) => setConditions(s => { s.media = e.target.value || null; }));
+$("#filters").addEventListener("submit", (e) => e.preventDefault());
+for (const [id, key] of [["#f-tags", "tags"], ["#f-exclude", "exclude"]]) {
+  $(id).addEventListener("keydown", (e) => {
+    if (e.key !== "Enter") return;
+    e.preventDefault();
+    const t = normTag(e.target.value);
+    e.target.value = "";
+    if (t && !state[key].includes(t)) setConditions(s => { s[key] = [...s[key], t]; });
+  });
+}
+
+// Reflect state in the form controls (e.g. after a chip is removed).
+function syncControls() {
+  if ($("#search").value !== state.q) $("#search").value = state.q;
+  $("#sort").value = state.sort;
+  $("#f-collection").value = state.collection || "";
+  $("#f-media").value = state.media || "";
+  renderConditions();
+}
+
+// Chips for every active condition, each removable, plus "Clear all".
+function renderConditions() {
+  const chips = [];
+  const chip = (label, remove) => chips.push({ label, remove });
+  if (state.q.trim()) chip(`Keyword: ${state.q.trim()}`, s => { s.q = ""; });
+  if (state.collection) {
+    const c = state.collections.find(c => String(c.id) === String(state.collection));
+    chip(`Collection: ${c ? c.name : "#" + state.collection}`, s => { s.collection = null; });
+  }
+  if (state.media) chip(`Type: ${state.media}`, s => { s.media = null; });
+  state.tags.forEach(t => chip(`Has tag: ${t}`, s => { s.tags = s.tags.filter(x => x !== t); }));
+  state.exclude.forEach(t => chip(`Without tag: ${t}`, s => { s.exclude = s.exclude.filter(x => x !== t); }));
+  if (state.tags.some(t => state.exclude.includes(t))) chips.push({ label: "A tag is both required and excluded: nothing can match", warn: true });
+
+  const box = $("#active-filters");
+  box.classList.toggle("hidden", !chips.length);
+  box.innerHTML = chips.length ? `<span class="muted">Filters:</span>` +
+    chips.map((c, i) => c.warn
+      ? `<span class="chip-warn">${esc(c.label)}</span>`
+      : `<button type="button" class="chip" data-i="${i}" aria-label="Remove filter ${esc(c.label)}">${esc(c.label)}</button>`).join("") +
+    `<button type="button" class="btn btn-ghost" id="clear-filters">Clear all</button>` : "";
+  $$("#active-filters .chip").forEach(b => b.addEventListener("click", () => setConditions(chips[+b.dataset.i].remove)));
+  $("#clear-filters")?.addEventListener("click", () => setConditions(s => {
+    s.q = ""; s.media = null; s.collection = null; s.tags = []; s.exclude = [];
+  }));
+}
+
+// Options for the collection / media / tag pickers.
+async function loadFilterOptions() {
+  try {
+    const [cols, tags] = await Promise.all([api("/api/collections"), api("/api/tags")]);
+    state.collections = cols.collections;
+    $("#f-collection").innerHTML = `<option value="">Any collection</option>` +
+      cols.collections.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join("");
+    $("#tag-options").innerHTML = tags.tags.map(t => `<option value="${esc(t.name)}">`).join("");
+    syncControls();
+  } catch (err) { toast("Could not load filter options", "err"); }
+}
 
 async function loadLibrary() {
-  const p = new URLSearchParams({ q: state.q, sort: state.sort, mode: state.mode, limit: "120" });
-  if (state.media) p.set("media_type", state.media);
-  if (state.tag) p.set("tag", state.tag);
-  if (state.collection) p.set("collection_id", state.collection);
-  const data = await api("/api/assets?" + p.toString());
+  const data = await api("/api/assets?" + searchParams().toString());
   renderFacets(data.facets);
   renderGrid(data.items, data.total);
-  const filt = state.media || (state.tag ? "#" + state.tag : null) || (state.collection ? "collection" : null);
-  $("#active-filter").classList.toggle("hidden", !filt);
-  if (filt) $("#active-filter").textContent = filt;
 }
 
 function renderGrid(items, total) {
-  $("#result-title").textContent = state.q ? `Results (${total})` : `Library (${total})`;
+  $("#result-title").textContent = hasConditions() ? `${total} matching assets` : `Library (${total})`;
+  $("#empty").textContent = hasConditions() ? "No assets match these filters." : "No assets yet. Click Upload to get started.";
   $("#empty").classList.toggle("hidden", items.length > 0);
   $("#grid").innerHTML = items.map(a => `
     <div class="card" data-uuid="${a.uuid}">
@@ -92,13 +175,24 @@ function renderGrid(items, total) {
   $$("#grid .card").forEach(c => c.addEventListener("click", () => openAsset(c.dataset.uuid)));
 }
 
+// Sidebar counts are whole-library statistics (labelled as such in the
+// markup); they do not follow the current filters.
 function renderFacets(facets) {
-  $("#facet-media").innerHTML = (facets.media_types || []).map(m =>
-    `<li class="${state.media===m.value?'active':''}" data-media="${m.value}"><span>${m.value}</span><span class="count">${m.count}</span></li>`).join("");
+  const media = facets.media_types || [];
+  $("#facet-media").innerHTML = media.map(m =>
+    `<li class="${state.media===m.value?'active':''}" data-media="${esc(m.value)}" title="${m.count} active assets in the library"><span>${esc(m.value)}</span><span class="count">${m.count}</span></li>`).join("");
   $("#facet-tags").innerHTML = (facets.tags || []).slice(0, 18).map(t =>
-    `<li class="${state.tag===t.value?'active':''}" data-tag="${esc(t.value)}"><span>${esc(t.value)}</span><span class="count">${t.count}</span></li>`).join("");
-  $$("#facet-media li").forEach(li => li.addEventListener("click", () => { state.media = state.media===li.dataset.media?null:li.dataset.media; loadLibrary(); }));
-  $$("#facet-tags li").forEach(li => li.addEventListener("click", () => { state.tag = state.tag===li.dataset.tag?null:li.dataset.tag; loadLibrary(); }));
+    `<li class="${state.tags.includes(t.value)?'active':''}" data-tag="${esc(t.value)}" title="${t.count} active assets in the library"><span>${esc(t.value)}</span><span class="count">${t.count}</span></li>`).join("");
+  $$("#facet-media li").forEach(li => li.addEventListener("click", () =>
+    setConditions(s => { s.media = s.media === li.dataset.media ? null : li.dataset.media; })));
+  $$("#facet-tags li").forEach(li => li.addEventListener("click", () => setConditions(s => {
+    const t = li.dataset.tag;
+    s.tags = s.tags.includes(t) ? s.tags.filter(x => x !== t) : [...s.tags, t];
+  })));
+  // Keep the media dropdown's options in step with the library.
+  const sel = $("#f-media");
+  const opts = `<option value="">Any type</option>` + media.map(m => `<option value="${esc(m.value)}">${esc(m.value)}</option>`).join("");
+  if (sel.innerHTML !== opts) { sel.innerHTML = opts; sel.value = state.media || ""; }
 }
 
 // ---------- asset detail drawer ----------
@@ -166,21 +260,25 @@ async function openAsset(uuid) {
   // wire detail actions
   $$("#drawer-body .similar-strip img").forEach(img => img.addEventListener("click", () => openAsset(img.dataset.uuid)));
   if (canEdit) {
+    // After an edit, refresh the list too: the asset may now (not) match.
     $("#d-save")?.addEventListener("click", async () => {
       const body = {};
       ["title","description","alt_text","dc_creator","rights_statement","retention_until"].forEach(f => { const el = $("#e-"+f); if (el) body[f] = el.value; });
-      await api("/api/assets/"+uuid, { method: "PATCH", json: body });
+      try { await api("/api/assets/"+uuid, { method: "PATCH", json: body }); }
+      catch { toast("Save failed", "err"); return; }
       toast("Saved"); openAsset(uuid); loadLibrary();
     });
     $("#tag-add")?.addEventListener("keydown", async (e) => {
       if (e.key === "Enter" && e.target.value.trim()) {
-        await api("/api/assets/"+uuid+"/tags", { json: { name: e.target.value.trim() } });
-        openAsset(uuid);
+        try { await api("/api/assets/"+uuid+"/tags", { json: { name: e.target.value.trim() } }); }
+        catch { toast("Could not add tag", "err"); return; }
+        openAsset(uuid); loadLibrary(); loadFilterOptions();
       }
     });
     $$("#tag-row .rm").forEach(rm => rm.addEventListener("click", async () => {
-      await api("/api/assets/"+uuid+"/tags/"+encodeURIComponent(rm.dataset.tag), { method: "DELETE" });
-      openAsset(uuid);
+      try { await api("/api/assets/"+uuid+"/tags/"+encodeURIComponent(rm.dataset.tag), { method: "DELETE" }); }
+      catch { toast("Could not remove tag", "err"); return; }
+      openAsset(uuid); loadLibrary();
     }));
     $("#d-share")?.addEventListener("click", async () => {
       const r = await api("/api/shares", { json: { target_type: "asset", target_id: a.id, permission: "download" } });
@@ -230,16 +328,15 @@ async function loadCollections() {
     `<div class="collection-card" data-id="${c.id}"><span class="n">${esc(c.name)}</span><span class="muted">${c.asset_count} assets</span><span class="muted">${esc(c.description||"")}</span></div>`).join("")
     || '<p class="muted">No collections yet.</p>';
   $$("#collection-list .collection-card").forEach(card => card.addEventListener("click", () => {
-    state.collection = card.dataset.id; state.media = null; state.tag = null;
     $$(".nav-item").forEach(b => b.classList.remove("active"));
     $('.nav-item[data-view="library"]').classList.add("active");
     $$(".view").forEach(v => v.classList.add("hidden")); $("#view-library").classList.remove("hidden");
-    loadLibrary();
+    setConditions(s => { s.collection = card.dataset.id; });
   }));
 }
 $("#btn-new-collection").addEventListener("click", async () => {
   const name = prompt("Collection name"); if (!name) return;
-  await api("/api/collections", { json: { name } }); loadCollections();
+  await api("/api/collections", { json: { name } }); loadCollections(); loadFilterOptions();
 });
 
 // ---------- dashboard ----------
