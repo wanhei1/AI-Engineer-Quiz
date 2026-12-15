@@ -303,3 +303,65 @@ def test_export_route_is_not_captured_by_asset_detail(client, auth, data):
 
 def test_export_rejects_invalid_sort(client, auth, data):
     assert client.get("/api/assets/export", params={"sort": "bogus"}, headers=auth).status_code == 422
+
+
+# --------------------------------------------------------------------------
+# Edits made through the existing endpoints show up in the next query/export
+# --------------------------------------------------------------------------
+def _scenario_uuids(client, auth, target_id):
+    listed = {i["uuid"] for i in client.get("/api/assets", params=scenario_params(target_id),
+                                            headers=auth).json()["items"]}
+    exported = {r["uuid"] for r in export_csv(client, auth, scenario_params(target_id))}
+    assert listed == exported
+    return listed
+
+
+def test_edits_adding_and_removing_a_tag(client, auth, data, target_id):
+    uuid = data["x_unapproved"]["uuid"]  # in the collection but lacks "approved"
+    assert uuid not in _scenario_uuids(client, auth, target_id)
+    try:
+        r = client.post(f"/api/assets/{uuid}/tags", json={"name": " Approved "}, headers=auth)
+        assert r.status_code == 200
+        assert uuid in _scenario_uuids(client, auth, target_id)
+    finally:
+        client.delete(f"/api/assets/{uuid}/tags/approved", headers=auth)
+    assert uuid not in _scenario_uuids(client, auth, target_id)
+
+
+def test_edits_adding_an_excluded_tag(client, auth, data, target_id):
+    uuid = data["m3"]["uuid"]
+    try:
+        client.post(f"/api/assets/{uuid}/tags", json={"name": "internal"}, headers=auth)
+        assert uuid not in _scenario_uuids(client, auth, target_id)
+    finally:
+        client.delete(f"/api/assets/{uuid}/tags/internal", headers=auth)
+    assert uuid in _scenario_uuids(client, auth, target_id)
+
+
+def test_edits_to_title_and_description_change_keyword_hits(client, auth, data, target_id):
+    uuid = data["m1"]["uuid"]  # matches "harbor" through its title only
+    original = {"title": data["m1"]["title"], "description": "Morning light over the docks"}
+    try:
+        r = client.patch(f"/api/assets/{uuid}", json={"title": "Sunrise over the docks"}, headers=auth)
+        assert r.status_code == 200
+        assert uuid not in _scenario_uuids(client, auth, target_id)
+
+        client.patch(f"/api/assets/{uuid}", json={"description": "Seen from the harbor master's office"},
+                     headers=auth)
+        assert uuid in _scenario_uuids(client, auth, target_id)
+        row = next(r for r in export_csv(client, auth, scenario_params(target_id)) if r["uuid"] == uuid)
+        assert row["title"] == "Sunrise over the docks"
+        assert row["description"] == "Seen from the harbor master's office"
+    finally:
+        client.patch(f"/api/assets/{uuid}", json=original, headers=auth)
+    assert uuid in _scenario_uuids(client, auth, target_id)
+
+
+def test_edits_deleting_an_asset_removes_it(client, auth, data, target_id):
+    uuid = data["m6"]["uuid"]
+    try:
+        assert client.delete(f"/api/assets/{uuid}", headers=auth).status_code == 200
+        assert uuid not in _scenario_uuids(client, auth, target_id)
+    finally:
+        client.patch(f"/api/assets/{uuid}", json={"status": "active"}, headers=auth)
+    assert uuid in _scenario_uuids(client, auth, target_id)
