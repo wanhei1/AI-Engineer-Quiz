@@ -72,15 +72,12 @@ CREATE INDEX IF NOT EXISTS idx_assets_sha    ON assets (sha256);
 CREATE INDEX IF NOT EXISTS idx_assets_status ON assets (status);
 CREATE INDEX IF NOT EXISTS idx_assets_media  ON assets (media_type);
 CREATE INDEX IF NOT EXISTS idx_assets_created ON assets (created_at);
--- Every list query filters on status and orders by one of these columns
--- (search.SORTS; the rowid is the implicit last key, hence the tie-break).
--- With them a page is read in order and stops at LIMIT; with only
--- idx_assets_status all rows of the status were fetched and sorted first.
-CREATE INDEX IF NOT EXISTS idx_assets_status_created ON assets (status, created_at);
-CREATE INDEX IF NOT EXISTS idx_assets_status_title   ON assets (status, title);
-CREATE INDEX IF NOT EXISTS idx_assets_status_size    ON assets (status, size);
--- Covers the dashboard's per-type counts and media-type filters.
-CREATE INDEX IF NOT EXISTS idx_assets_status_media   ON assets (status, media_type);
+-- search.SORTS orders by created_at (idx_assets_created), title or size.
+-- None of these starts with status, so a soft delete does not move them.
+CREATE INDEX IF NOT EXISTS idx_assets_title ON assets (title);
+CREATE INDEX IF NOT EXISTS idx_assets_size  ON assets (size);
+-- Counts a media-type filter without reading asset rows.
+CREATE INDEX IF NOT EXISTS idx_assets_media_status ON assets (media_type, status);
 
 CREATE TABLE IF NOT EXISTS asset_metadata (
     asset_id  INTEGER PRIMARY KEY,

@@ -179,9 +179,10 @@ def build_where(*, q: str = "", media_type: Optional[str] = None,
             sized.append((_keyword_hits(fts), "fts"))
         if sized:
             lead = min(sized)[1]
-    # With a lead list, status and media type must not pull SQLite onto one
-    # of their indexes instead; without one, they are what it should use.
-    plus = "+" if lead else ""
+    # With a lead list, or when walking the sort index, status and media type
+    # must not pull SQLite onto one of their indexes; otherwise they are what
+    # it should use.
+    plus = "+" if lead or per_row else ""
 
     where = [f"{plus}a.status = ?"]
     params: list = [status]

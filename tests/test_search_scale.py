@@ -289,13 +289,22 @@ def test_query_starts_from_the_smallest_known_list(catalog, monkeypatch):
     assert where(media_type="image").strip().startswith("a.status = ?")
 
 
-def test_per_row_phrasing_has_no_lead_list(catalog):
-    sql, _ = search.build_where(q="harbor", tags=["rare", "common"], exclude_tags=["half"],
-                                collection_id=1, per_row=True)
-    assert sql.startswith("a.status = ?")
-    assert TAG_LIST not in sql and COLLECTION_LIST not in sql
-    assert "+a.id IN (SELECT rowid FROM asset_fts" in sql
-    assert "NOT IN" not in sql
+def _plan(conn, where, params, sort) -> str:
+    return " | ".join(r[3] for r in conn.execute(
+        f"EXPLAIN QUERY PLAN SELECT a.* FROM assets a WHERE {where} "
+        f"ORDER BY {search.SORTS[sort]} LIMIT 24", params))
+
+
+@pytest.mark.parametrize("sort, index", [("newest", "idx_assets_created"), ("oldest", "idx_assets_created"),
+                                         ("name", "idx_assets_title"), ("largest", "idx_assets_size")])
+def test_per_row_page_walks_the_sort_index_without_sorting(catalog, sort, index):
+    where, params = search.build_where(q="harbor", tags=["rare", "common"], exclude_tags=["half"],
+                                       media_type="image", collection_id=1, per_row=True)
+    assert where.startswith("+a.status = ?")
+    assert TAG_LIST not in where and COLLECTION_LIST not in where and "NOT IN" not in where
+    assert "+a.id IN (SELECT rowid FROM asset_fts" in where
+    plan = _plan(catalog, where, params, sort)
+    assert f"SCAN a USING INDEX {index}" in plan and "ORDER BY" not in plan, plan
 
 
 def test_rare_tag_page_reads_only_that_tags_assets(catalog):
