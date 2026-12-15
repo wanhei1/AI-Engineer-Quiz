@@ -18,7 +18,7 @@
 | D9 | 侧栏 Media type / Top tags 数字是全库统计，标题未说明 | 可能被误读为当前匹配数 |
 | D10 | 没有导出接口；若新增 `/api/assets/export`，会被 `/api/assets/{uuid}` 先匹配成 404 | 路由需注册在详情路由之前 |
 
-范围外但观察到的问题记入 `SUBMISSION.md`，不在本次修改。
+范围外但观察到的问题记入 `PROCESS.md`，不在本次修改。
 
 ## 2. 筛选语义
 

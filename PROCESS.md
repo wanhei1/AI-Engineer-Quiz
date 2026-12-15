@@ -54,7 +54,7 @@ status param exposed -> 200
 
 - **现象**：`q=harbor&sort=oldest` 返回 `Harbor 1, 2, 3, 4, 0`，既不是创建时间顺序，也不是 id 顺序。
 - **发现**：读 `search.py` 时看到有关键词时固定 `ORDER BY bm25(...)`，再用探针确认。
-- **修改**：有关键词时同样使用所选排序（取舍见 SUBMISSION §5）。
+- **修改**：有关键词时同样使用所选排序（取舍见 SUBMISSION §3）。
 - **确认**：先写 `test_keyword_search_respects_sort`，在旧代码上 `newest`、`oldest` 两个用例都失败；改完后通过。
 - **提交**：`9d99a4b`
 
@@ -80,7 +80,7 @@ status param exposed -> 200
 - **现象**：搜索 `campaign` 命中了只带 `campaign-2025` 标签的素材。
 - **发现**：探针脚本。
 - **影响**：说明标签条件不能走全文检索，否则 `campaign` 会匹配到 `campaign-2025`。
-- **修改**：标签条件直接查 `tags` 表做整名匹配。关键词搜索仍沿用原有字段，这一点作为取舍写在 SUBMISSION §5。
+- **修改**：标签条件直接查 `tags` 表做整名匹配。关键词搜索仍沿用原有字段，这一点作为取舍写在 SUBMISSION §3。
 - **确认**：`test_tag_match_is_whole_name_not_fts_token`，场景数据中的 `x_tag_prefix`。
 - **提交**：`b7a5977`
 
@@ -168,7 +168,7 @@ status param exposed -> 200
 
 ## 4. 范围外的发现是怎么来的
 
-这些问题没有修改，详见 SUBMISSION §8。
+这些问题与本题无关，没有修改，记录在此。
 
 | 发现 | 来源 |
 | --- | --- |
@@ -180,6 +180,5 @@ status param exposed -> 200
 
 ## 5. 没有覆盖到的地方
 
-- 前端行为没有自动化测试，§3.1、§3.2 这类问题只能靠人工走查发现，以后改动可能再次引入。
 - D4 只证明了顺序原先不由 id 决定，没有构造出真正跨页重复的情形。
 - D8 修复前没有在浏览器里复现，依据是代码和 `fetch` 规范。
