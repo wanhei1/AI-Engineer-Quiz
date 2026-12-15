@@ -157,5 +157,3 @@ Windows PowerShell 用 `$env:KEEPSTACK_AI_ENABLED="false"` 设置环境变量。
 5. 在全新克隆中按本文步骤从零跑一遍，再写本文件。
 
 每个问题怎么发现、根因是什么、改了什么、怎么确认修好，包括开发中我自己写错又改正的地方，见 [PROCESS.md](PROCESS.md)。
-
-开发中使用了 AI 编程工具（Claude Code）辅助阅读代码、编写实现和测试。所有改动都经过测试和浏览器走查验证，关键决策记录在 SPEC、各提交说明和本文 §5 中。
