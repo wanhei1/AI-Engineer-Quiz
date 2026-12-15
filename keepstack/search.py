@@ -140,6 +140,40 @@ def build_where(*, q: str = "", media_type: Optional[str] = None,
     return " AND ".join(where), params
 
 
+def export_rows(
+    *,
+    q: str = "",
+    media_type: Optional[str] = None,
+    tag: Optional[str] = None,
+    tags: Iterable[str] = (),
+    exclude_tags: Iterable[str] = (),
+    collection_id: Optional[int] = None,
+    sort: str = "newest",
+) -> list[dict]:
+    """Every asset the equivalent keyword search matches, in the same order,
+    with its tag names. Shares build_where() and SORTS with search(), so the
+    export cannot drift from the list."""
+    conn = get_conn()
+    where_sql, params = build_where(q=q, media_type=media_type, tags=[tag, *tags],
+                                    exclude_tags=exclude_tags, collection_id=collection_id)
+    rows = [dict(r) for r in conn.execute(
+        f"""SELECT a.id, a.uuid, a.title, a.description, a.filename, a.media_type, a.created_at
+            FROM assets a WHERE {where_sql} ORDER BY {SORTS.get(sort, SORTS['newest'])}""",
+        params,
+    )]
+    tag_map: dict[int, list[str]] = {}
+    for r in conn.execute(
+        f"""SELECT at.asset_id, t.name FROM asset_tags at JOIN tags t ON t.id = at.tag_id
+            WHERE at.asset_id IN (SELECT a.id FROM assets a WHERE {where_sql})
+            ORDER BY t.name""",
+        params,
+    ):
+        tag_map.setdefault(r["asset_id"], []).append(r["name"])
+    for row in rows:
+        row["tags"] = tag_map.get(row["id"], [])
+    return rows
+
+
 def _semantic_search(q, media_type, status, limit, offset) -> dict:
     conn = get_conn()
     qvec = ai.embed(q)

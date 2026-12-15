@@ -3,12 +3,16 @@
 Every test runs against the fixed dataset in keepstack/scenario.py, loaded
 into an emptied catalog, so totals and orderings are exact.
 """
+import csv
+import io
+
 import pytest
 from fastapi.testclient import TestClient
 
 from keepstack import scenario
 from keepstack.app import app
 from keepstack.db import get_conn, init_db
+from keepstack.export import COLUMNS
 
 
 def _wipe_catalog() -> None:
@@ -227,3 +231,75 @@ def test_only_active_assets(client, auth, data):
 
 def test_list_requires_login(client, data):
     assert client.get("/api/assets").status_code == 401
+
+
+# --------------------------------------------------------------------------
+# CSV export
+# --------------------------------------------------------------------------
+def export_csv(client, auth, params):
+    r = client.get("/api/assets/export", params=params, headers=auth)
+    assert r.status_code == 200, r.text
+    assert r.headers["content-type"].startswith("text/csv")
+    assert r.content.startswith(b"\xef\xbb\xbf")  # BOM for Excel
+    return list(csv.DictReader(io.StringIO(r.content.decode("utf-8-sig"), newline="")))
+
+
+@pytest.mark.parametrize("sort", ["newest", "oldest"])
+def test_export_matches_every_page_of_the_list(client, auth, data, target_id, sort):
+    params = scenario_params(target_id, sort=sort)
+    params.pop("limit")
+    listed, _ = _all_pages(client, auth, params, page_size=2)
+    rows = export_csv(client, auth, params)
+    assert [r["uuid"] for r in rows] == listed
+    assert len(rows) == len(scenario.EXPECTED_MATCHES)
+
+
+def test_export_is_not_limited_to_the_current_page(client, auth, data, target_id):
+    rows = export_csv(client, auth, scenario_params(target_id, limit=1, offset=3))
+    assert len(rows) == len(scenario.EXPECTED_MATCHES)
+
+
+def test_export_columns_and_tag_format(client, auth, data, target_id):
+    r = client.get("/api/assets/export", params=scenario_params(target_id), headers=auth)
+    header = r.content.decode("utf-8-sig").split("\r\n", 1)[0]
+    assert header.split(",") == COLUMNS
+    rows = {r["uuid"]: r for r in export_csv(client, auth, scenario_params(target_id))}
+    m4 = rows[data["m4"]["uuid"]]
+    assert m4["tags"] == "approved;campaign;food"
+    assert m4["filename"] == "m4.jpg" and m4["media_type"] == "image"
+    assert m4["created_at"] == scenario.TIE
+    assert rows[data["m7"]["uuid"]]["media_type"] == "document"
+
+
+def test_export_round_trips_cjk_commas_quotes_and_newlines(client, auth, data, target_id):
+    rows = {r["uuid"]: r for r in export_csv(client, auth, scenario_params(target_id))}
+    m5 = next(a for a in scenario.ASSETS if a[0] == "m5")
+    row = rows[data["m5"]["uuid"]]
+    assert row["title"] == m5[1]
+    assert row["description"] == m5[2]
+
+
+def test_export_with_no_matches_still_has_header(client, auth, data):
+    r = client.get("/api/assets/export", params={"q": "no-such-word-anywhere"}, headers=auth)
+    assert r.status_code == 200
+    assert r.content.decode("utf-8-sig") == ",".join(COLUMNS) + "\r\n"
+
+
+def test_export_applies_media_type(client, auth, data, target_id):
+    rows = export_csv(client, auth, scenario_params(target_id, media_type="document"))
+    assert [r["uuid"] for r in rows] == [data["m7"]["uuid"]]
+
+
+def test_export_requires_login(client, data):
+    assert client.get("/api/assets/export").status_code == 401
+
+
+def test_export_route_is_not_captured_by_asset_detail(client, auth, data):
+    # /api/assets/{uuid} would answer 404 "Asset not found" if registered first.
+    r = client.get("/api/assets/export", headers=auth)
+    assert r.status_code == 200
+    assert r.headers["content-disposition"].startswith('attachment; filename="keepstack-export-')
+
+
+def test_export_rejects_invalid_sort(client, auth, data):
+    assert client.get("/api/assets/export", params={"sort": "bogus"}, headers=auth).status_code == 422

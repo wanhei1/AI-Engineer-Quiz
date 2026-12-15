@@ -9,6 +9,7 @@ from __future__ import annotations
 import io
 import ipaddress
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -18,7 +19,7 @@ from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
                                PlainTextResponse, Response)
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, ingest, search, standards, storage, thumbnails
+from . import __version__, export, ingest, search, standards, storage, thumbnails
 from .audit import log, now_iso
 from .auth import (authenticate, hash_password, login_locked, make_token,
                    note_login_failure, note_login_success, role_at_least,
@@ -175,25 +176,52 @@ async def upload_assets(
     return {"created": results}
 
 
+class SearchFilters:
+    """Query parameters shared by the asset list and the CSV export.
+
+    Declared once so the two endpoints cannot accept different filters.
+    Only active assets are ever returned; the old `status` parameter let
+    any signed-in user page through deleted assets and is not accepted.
+    """
+
+    def __init__(
+        self,
+        q: str = "",
+        media_type: Optional[str] = None,
+        tag: Optional[str] = None,
+        tags: list[str] = Query([], description="Must carry all of these (repeat the parameter)"),
+        exclude_tags: list[str] = Query([], description="Must carry none of these"),
+        collection_id: Optional[int] = None,
+        sort: SortKey = "newest",
+    ):
+        self.kwargs = dict(q=q, media_type=media_type, tag=tag, tags=tags,
+                           exclude_tags=exclude_tags, collection_id=collection_id, sort=sort)
+
+
 @app.get("/api/assets")
 def list_assets(
-    q: str = "",
-    media_type: Optional[str] = None,
-    tag: Optional[str] = None,
-    tags: list[str] = Query([], description="Must carry all of these (repeat the parameter)"),
-    exclude_tags: list[str] = Query([], description="Must carry none of these"),
-    collection_id: Optional[int] = None,
-    sort: SortKey = "newest",
+    filters: SearchFilters = Depends(),
     mode: Literal["keyword", "semantic"] = "keyword",
     limit: int = Query(60, ge=1, le=200),
     offset: int = Query(0, ge=0),
     user: dict = Depends(require_user),
 ):
-    # Only active assets are listed; the old `status` parameter let any
-    # signed-in user page through deleted assets and is no longer accepted.
-    return search.search(q=q, media_type=media_type, tag=tag, tags=tags,
-                         exclude_tags=exclude_tags, collection_id=collection_id,
-                         sort=sort, mode=mode, limit=limit, offset=offset)
+    return search.search(**filters.kwargs, mode=mode, limit=limit, offset=offset)
+
+
+# Must stay above /api/assets/{uuid}, which would otherwise capture "export".
+@app.get("/api/assets/export")
+def export_assets(request: Request, filters: SearchFilters = Depends(),
+                  user: dict = Depends(require_user)):
+    """Download every asset matching the filters as CSV (not just one page)."""
+    rows = search.export_rows(**filters.kwargs)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    log("asset.export", user=user, detail=f"{len(rows)} rows", ip=client_ip(request))
+    return Response(
+        content=export.to_csv(rows),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="keepstack-export-{stamp}.csv"'},
+    )
 
 
 def _get_asset_or_404(uuid: str) -> dict:
