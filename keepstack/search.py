@@ -113,8 +113,13 @@ def build_where(*, q: str = "", media_type: Optional[str] = None,
     where = ["a.status = ?"]
     params: list = [status]
     if q.strip():
+        fts = _fts_query(q)
+        if not fts:
+            # Non-blank input with nothing searchable ("!!!", "()") would
+            # produce an empty MATCH, which is an FTS5 syntax error.
+            return _NO_MATCH
         where.append("a.id IN (SELECT rowid FROM asset_fts WHERE asset_fts MATCH ?)")
-        params.append(_fts_query(q))
+        params.append(fts)
     if media_type:
         where.append("a.media_type = ?")
         params.append(media_type)

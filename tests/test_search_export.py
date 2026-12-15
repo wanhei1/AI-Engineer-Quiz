@@ -180,3 +180,50 @@ def test_paging_is_repeatable(client, auth, data, target_id):
 def test_offset_past_the_end_returns_empty_page_with_total(client, auth, data, target_id):
     body = client.get("/api/assets", params=scenario_params(target_id, offset=50), headers=auth).json()
     assert body["items"] == [] and body["total"] == len(scenario.EXPECTED_MATCHES)
+
+
+# --------------------------------------------------------------------------
+# Input handling
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize("params", [
+    {"limit": -1}, {"limit": 0}, {"limit": 201}, {"limit": "abc"},
+    {"offset": -1}, {"offset": "x"}, {"sort": "bogus"}, {"mode": "bogus"},
+])
+def test_invalid_paging_params_are_rejected(client, auth, data, params):
+    r = client.get("/api/assets", params=params, headers=auth)
+    assert r.status_code == 422, (params, r.status_code)
+
+
+@pytest.mark.parametrize("q", ["!!!", '"', "*", "()", "-", "'", "%_", "   !  "])
+def test_punctuation_only_query_returns_nothing_not_500(client, auth, data, q):
+    r = client.get("/api/assets", params={"q": q}, headers=auth)
+    assert r.status_code == 200
+    assert r.json()["total"] == 0
+
+
+@pytest.mark.parametrize("q", ['harbor"', '"harbor"', "harbor*", "(harbor)", "harbor:", "HARBOR"])
+def test_fts_syntax_characters_are_treated_as_text(client, auth, data, target_id, q):
+    base = client.get("/api/assets", params=scenario_params(target_id), headers=auth).json()
+    body = client.get("/api/assets", params=scenario_params(target_id, q=q), headers=auth).json()
+    assert [i["uuid"] for i in body["items"]] == [i["uuid"] for i in base["items"]]
+
+
+def test_blank_query_means_no_keyword_filter(client, auth, data):
+    a = client.get("/api/assets", params={"q": "   "}, headers=auth).json()["total"]
+    b = client.get("/api/assets", headers=auth).json()["total"]
+    assert a == b == len(scenario.ASSETS) - 1
+
+
+def test_cjk_keyword(client, auth, data):
+    keys = keys_of(data, client.get("/api/assets", params={"q": "港口"}, headers=auth).json()["items"])
+    assert keys == ["m5"]
+
+
+def test_only_active_assets(client, auth, data):
+    for params in ({"q": "archive"}, {"status": "deleted"}, {"limit": 200}):
+        keys = keys_of(data, client.get("/api/assets", params=params, headers=auth).json()["items"])
+        assert "x_deleted" not in keys
+
+
+def test_list_requires_login(client, data):
+    assert client.get("/api/assets").status_code == 401

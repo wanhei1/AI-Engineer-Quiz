@@ -10,7 +10,7 @@ import io
 import ipaddress
 import json
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import (Body, Depends, FastAPI, File, Form, HTTPException, Query,
                      Request, UploadFile)
@@ -27,6 +27,8 @@ from .config import config
 from .db import get_conn, init_db, transaction
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+
+SortKey = Literal["newest", "oldest", "name", "largest"]  # keys of search.SORTS
 
 app = FastAPI(title="Keepstack DAM", version="0.1.0")
 
@@ -181,16 +183,17 @@ def list_assets(
     tags: list[str] = Query([], description="Must carry all of these (repeat the parameter)"),
     exclude_tags: list[str] = Query([], description="Must carry none of these"),
     collection_id: Optional[int] = None,
-    status: str = "active",
-    sort: str = "newest",
-    mode: str = "keyword",
-    limit: int = Query(60, le=200),
-    offset: int = 0,
+    sort: SortKey = "newest",
+    mode: Literal["keyword", "semantic"] = "keyword",
+    limit: int = Query(60, ge=1, le=200),
+    offset: int = Query(0, ge=0),
     user: dict = Depends(require_user),
 ):
+    # Only active assets are listed; the old `status` parameter let any
+    # signed-in user page through deleted assets and is no longer accepted.
     return search.search(q=q, media_type=media_type, tag=tag, tags=tags,
                          exclude_tags=exclude_tags, collection_id=collection_id,
-                         status=status, sort=sort, mode=mode, limit=limit, offset=offset)
+                         sort=sort, mode=mode, limit=limit, offset=offset)
 
 
 def _get_asset_or_404(uuid: str) -> dict:
