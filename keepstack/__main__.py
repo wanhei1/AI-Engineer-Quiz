@@ -1,5 +1,8 @@
 """Run Keepstack: ``python -m keepstack`` (optionally ``... seed`` first).
 
+``python -m keepstack seed-scenario`` loads the fixed harbor-campaign dataset
+used by the search/export tests (see keepstack/scenario.py).
+
 Environment:
   KEEPSTACK_HOST (default 0.0.0.0)   KEEPSTACK_PORT (default 8000)
 """
@@ -16,6 +19,10 @@ def main() -> None:
     if len(sys.argv) > 1 and sys.argv[1] == "seed":
         from .seed import run_seed
         run_seed()
+        return
+    if len(sys.argv) > 1 and sys.argv[1] == "seed-scenario":
+        from .scenario import run_scenario_seed
+        run_scenario_seed()
         return
     if len(sys.argv) > 1 and sys.argv[1] == "reindex":
         from . import vision
