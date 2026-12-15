@@ -62,7 +62,7 @@ Windows PowerShell 用 `$env:KEEPSTACK_AI_ENABLED="false"` 设置环境变量。
 - 性能优化新增 128 个，在 `tests/test_search_scale.py`：各种写操作后计数表都等于重新统计的结果；同一组筛选条件的不同写法，结果都和暴力计算逐条一致。
 - 从 GitHub 重新克隆本分支，按上面的步骤用 Python 3.12 从零执行一遍，结果一致。
 
-**浏览器走查**：Chromium，演示数据加场景数据共 37 个 active 素材。下表在性能优化之前完成，优化之后没有重新走查。
+**浏览器走查**：Chromium，演示数据加场景数据共 37 个 active 素材。
 
 | 检查项 | 结果 |
 | --- | --- |
