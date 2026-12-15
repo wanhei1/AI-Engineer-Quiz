@@ -48,36 +48,23 @@ def search(
     if mode == "semantic" and q.strip():
         return _semantic_search(q, media_type, status, limit, offset)
 
-    where = ["a.status = ?"]
-    params: list = [status]
-    join = ""
-
+    where_sql, params = _where(q=q, media_type=media_type, tag=tag,
+                               collection_id=collection_id, status=status)
     if q.strip():
-        join += " JOIN asset_fts f ON f.rowid = a.id"
-        where.append("asset_fts MATCH ?")
-        params.append(_fts_query(q))
-    if media_type:
-        where.append("a.media_type = ?")
-        params.append(media_type)
-    if tag:
-        join += (" JOIN asset_tags at ON at.asset_id = a.id"
-                 " JOIN tags t ON t.id = at.tag_id AND t.name = ?")
-        params.append(tag.lower())
-    if collection_id:
-        join += " JOIN collection_assets ca ON ca.asset_id = a.id AND ca.collection_id = ?"
-        params.append(collection_id)
-
-    where_sql = " AND ".join(where)
-    order = "bm25(asset_fts)" if q.strip() else SORTS.get(sort, SORTS["newest"])
+        order = ("(SELECT bm25(asset_fts) FROM asset_fts "
+                 "WHERE asset_fts MATCH ? AND asset_fts.rowid = a.id)")
+        order_params = [_fts_query(q)]
+    else:
+        order, order_params = SORTS.get(sort, SORTS["newest"]), []
 
     total = conn.execute(
-        f"SELECT COUNT(*) AS c FROM assets a{join} WHERE {where_sql}", params
+        f"SELECT COUNT(*) AS c FROM assets a WHERE {where_sql}", params
     ).fetchone()["c"]
 
     rows = conn.execute(
-        f"""SELECT a.* FROM assets a{join} WHERE {where_sql}
+        f"""SELECT a.* FROM assets a WHERE {where_sql}
             ORDER BY {order} LIMIT ? OFFSET ?""",
-        [*params, limit, offset],
+        [*params, *order_params, limit, offset],
     ).fetchall()
 
     return {
@@ -86,6 +73,33 @@ def search(
         "facets": _facets(status),
         "mode": mode,
     }
+
+
+def _where(*, q: str, media_type: Optional[str], tag: Optional[str],
+           collection_id: Optional[int], status: str) -> tuple[str, list]:
+    """Build the WHERE clause for keyword/filter search over ``assets a``.
+
+    Every condition is a predicate on ``a`` (EXISTS / IN subqueries rather
+    than joins), so the count query and the page query share it verbatim
+    and a row can never be duplicated by a one-to-many join.
+    """
+    where = ["a.status = ?"]
+    params: list = [status]
+    if q.strip():
+        where.append("a.id IN (SELECT rowid FROM asset_fts WHERE asset_fts MATCH ?)")
+        params.append(_fts_query(q))
+    if media_type:
+        where.append("a.media_type = ?")
+        params.append(media_type)
+    if tag:
+        where.append("EXISTS (SELECT 1 FROM asset_tags at JOIN tags t ON t.id = at.tag_id "
+                     "WHERE at.asset_id = a.id AND t.name = ?)")
+        params.append(tag.lower())
+    if collection_id:
+        where.append("EXISTS (SELECT 1 FROM collection_assets ca "
+                     "WHERE ca.asset_id = a.id AND ca.collection_id = ?)")
+        params.append(collection_id)
+    return " AND ".join(where), params
 
 
 def _semantic_search(q, media_type, status, limit, offset) -> dict:
